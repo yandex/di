@@ -174,6 +174,7 @@ func TestWrapRejectsBadShapes(t *testing.T) {
 	s.Wire[wStore](newWPG)
 	cases := map[string]func(){
 		"not a function":    func() { s.Wrap[wStore](42) },
+		"nil function":      func() { s.Wrap[wStore]((func(wStore) wStore)(nil)) },
 		"only variadic":     func() { s.Wrap[wStore](func(...wStore) wStore { return nil }) },
 		"no parameters":     func() { s.Wrap[wStore](func() wStore { return nil }) },
 		"wrong first param": func() { s.Wrap[wStore](func(*wCache) wStore { return nil }) },

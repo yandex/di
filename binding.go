@@ -492,7 +492,7 @@ var errorType = reflect.TypeFor[error]()
 // be a function".
 func function(name, role string, fn any, served reflect.Type) (invoke func([]reflect.Value) []reflect.Value, ft reflect.Type, fails bool) {
 	fv := reflect.ValueOf(fn)
-	if !fv.IsValid() || fv.Kind() != reflect.Func {
+	if !fv.IsValid() || fv.Kind() != reflect.Func || fv.IsNil() {
 		panic(fmt.Sprintf("di: %s: %s must be a function, got %T", name, role, fn))
 	}
 	ft = fv.Type()
@@ -521,14 +521,21 @@ type want struct {
 	variadic bool // the constructor's ...T, which is a []T like any other
 }
 
-// hint is what a not-provided error adds for w: a plain dependency on the []T
-// a variadic ...T is may not be what its author meant.
+// bareVariadic reports whether w is a variadic ...T that Needs left a plain
+// dependency on []T, which may not be what its author meant.
+func (w want) bareVariadic() bool { return w.variadic && w.kind == wantValue }
+
+// hint is what an error that w is not provided adds.
 func (w want) hint() string {
-	if !w.variadic || w.kind != wantValue {
+	if !w.bareVariadic() {
 		return ""
 	}
-	elem := w.param.Elem()
-	return fmt.Sprintf("; the variadic ...%s is filled as a %s, and Needs(di.AllOf[%s]()) fills it with the group", elem, w.param, elem)
+	return variadicHint(w.param.Elem())
+}
+
+// variadicHint says how a ...elem parameter is filled.
+func variadicHint(elem reflect.Type) string {
+	return fmt.Sprintf("; the variadic ...%s is filled as a []%s, and Needs(di.AllOf[%s]()) fills it with the group", elem, elem, elem)
 }
 
 // wantKind says how a parameter is resolved: as Get, as Maybe, or as All.
@@ -574,9 +581,9 @@ func (s *Scope) arguments(wants []want, args []reflect.Value) {
 			}
 			args[i] = slice
 		default:
-			if hint := w.hint(); hint != "" {
+			if w.bareVariadic() {
 				if b, _ := s.st.lookup(w.k); b == nil {
-					panic(s.notProvided(w.k, hint))
+					panic(s.notProvided(w.k, w.hint()))
 				}
 			}
 			args[i] = argument(s.get(w.k), w.param)
@@ -756,6 +763,9 @@ func (b *binding) need(n Need, at string) {
 		}
 	}
 	switch {
+	case i < 0 && n.kind == wantOptional && slices.ContainsFunc(b.wants, func(w want) bool { return w.variadic && w.param.Elem() == param }):
+		bad("(%s) matches no %s parameter of the constructor%s, or Needs(di.Optional[[]%s]()) with nothing when nothing provides one",
+			n, typeName(param), variadicHint(param), param)
 	case i < 0:
 		bad("(%s) matches no %s parameter of the constructor", n, typeName(param))
 	case matches > 1:
@@ -764,7 +774,7 @@ func (b *binding) need(n Need, at string) {
 	case b.wants[i].kind != wantValue:
 		bad("(%s) would change the %s parameter, already resolved as %s", n, typeName(param), b.wants[i].kind)
 	}
-	b.wants[i] = want{k: n.k, param: param, kind: n.kind}
+	b.wants[i].k, b.wants[i].kind = n.k, n.kind
 }
 
 // String names a kind the way the Need that set it was written.

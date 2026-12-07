@@ -138,6 +138,7 @@ func TestWireRejectsBadShapes(t *testing.T) {
 	cases := map[string]func(s *di.Scope){
 		"not a function":    func(s *di.Scope) { s.Wire[*wDB](42) },
 		"nil":               func(s *di.Scope) { s.Wire[*wDB](nil) },
+		"nil function":      func(s *di.Scope) { s.Wire[*wDB]((func(wCfg) *wDB)(nil)) },
 		"no result":         func(s *di.Scope) { s.Wire[*wDB](func(wCfg) {}) },
 		"three results":     func(s *di.Scope) { s.Wire[*wDB](func() (*wDB, error, bool) { return nil, nil, false }) },
 		"wrong result type": func(s *di.Scope) { s.Wire[*wDB](newWRepo) },
@@ -307,6 +308,9 @@ func TestNeedsRejections(t *testing.T) {
 			s.Wire[*wDB](func(a, b *wTracer) *wDB { return &wDB{} }).
 				Needs(di.Optional[*wTracer]())
 		}},
+		{"optional element of a variadic", "Needs(di.AllOf[di_test.wOpt]()) fills it with the group, or Needs(di.Optional[[]di_test.wOpt]())", func(s *di.Scope) {
+			s.Wire[*wClient](newWClient).Needs(di.Optional[wOpt]())
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mustPanic(t, tc.want, func() { tc.wire(di.New()) })
@@ -429,6 +433,14 @@ func TestWireVariadicNotProvidedSaysHow(t *testing.T) {
 	err = s.Validate().Err()
 	if !errors.Is(err, di.ErrNotProvided) || !strings.HasSuffix(err.Error(), hint) {
 		t.Fatalf("Validate: got %v", err)
+	}
+
+	// A Scoped one is owed to a descendant rather than missing, and says so.
+	scoped := di.New()
+	scoped.Value(wCfg{})
+	scoped.Wire[*wClient](newWClient).Scoped()
+	if owed := scoped.Validate().Owed; len(owed) != 1 || !strings.HasSuffix(owed[0], hint) {
+		t.Fatalf("Validate: owed %q", owed)
 	}
 }
 

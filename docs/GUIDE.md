@@ -671,18 +671,18 @@ parameter it is:
 app.Wire[*Router](NewRouter).Needs(di.AllOf[Route]())
 ```
 
-A variadic parameter takes it the same way, so a constructor with functional
-options is registered as it is:
+That is `All[Route]()` called where the constructor runs, so a `Scoped`
+consumer sees the members its own scope adds, and an empty group is the nil
+slice rather than an error. The dependency stays declared, so `Validate`
+walks every member and `Explain` draws them.
+
+A variadic parameter takes a group the same way, so a constructor with
+functional options is registered as it is:
 
 ```go
 // func NewClient(cfg Config, opts ...Option) *Client
 app.Wire[*Client](NewClient).Needs(di.AllOf[Option]())
 ```
-
-That is `All[Route]()` called where the constructor runs, so a `Scoped`
-consumer sees the members its own scope adds, and an empty group is the nil
-slice rather than an error. The dependency stays declared, so `Validate`
-walks every member and `Explain` draws them.
 
 Membership is read when you ask, so a group may grow and adding a member is
 never rejected. A value already built from the group keeps the members it

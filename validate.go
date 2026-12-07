@@ -185,14 +185,14 @@ func (v *validator) walk(b *binding, holder *state, md mode, path []step) {
 }
 
 // missing reports k, which b declares and nothing provides, as md says to;
-// hint ends an error's message.
+// hint ends the line.
 func (v *validator) missing(k key, hint string, b *binding, holder *state, md mode, path []step) {
 	switch {
 	case md == cyclesOnly:
 	case md == lenient && len(v.stubs) > 0:
 		v.err(fmt.Errorf("di: %s: %w by this scope or the stubs (needed by %s; scoped, provided at %s)%s", k, ErrNotProvided, keysOf(path), b.site, hint))
 	case md == lenient:
-		v.owed(fmt.Sprintf("%s: needed by %s (scoped, provided at %s)", k, b.key, b.site))
+		v.owed(fmt.Sprintf("%s: needed by %s (scoped, provided at %s)%s", k, b.key, b.site, hint))
 	case len(path) > 1:
 		v.err(fmt.Errorf("di: %s: %w in scope %s (needed by %s; %s is Scoped, so the singleton %s would build it there)%s",
 			k, ErrNotProvided, holder.name, keysOf(path), b.key, path[0].b.key, hint))

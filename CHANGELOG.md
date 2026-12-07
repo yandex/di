@@ -20,6 +20,12 @@ below says plainly whether an upgrade can break a caller.
 
 ### Fixed
 
+- `Wire` and `Wrap` accepted a nil function of the right type,
+  `(func() *DB)(nil)`, which `Validate` passed and the build failed on with
+  a reflect panic. It is rejected at registration, as `nil` itself was.
+
+### Fixed
+
 - `Explain` drew an unbuilt `Scoped` service once per binding, so the same
   service reached under a second holder read "see above", hiding a
   dependency missing there that `Validate` reported. A declared node is now
