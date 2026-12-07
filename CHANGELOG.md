@@ -2,14 +2,20 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-While the major version is 0, a minor bump may change behaviour. Each entry
-below says plainly whether an upgrade can break a caller.
+From 1.0.0 a minor or patch release does not break a caller; before it, a
+minor bump could change behaviour. Each entry below says plainly whether an
+upgrade can break a caller.
 
 ## [Unreleased]
 
-`Binding.Scope` is gone. **An upgrade breaks a caller** that still calls
-it; `Binding.Owner` is the same method under a name that cannot be mistaken
-for `Scoped`. Nothing else a caller can see changes.
+## [1.0.0] - 2026-12-07
+
+The first stable release: from here the exported API of `di`, `dihttp` and
+`dislog` changes only compatibly until a new major version. `go doc -all`
+against 0.21.0 differs only by `Binding.Scope`, deprecated there and removed
+here. **An upgrade breaks a caller** that still calls it; `Binding.Owner` is
+the same method under a name that cannot be mistaken for `Scoped`. Nothing
+else a caller can see changes. `digrpc/v1.0.0` requires this release.
 
 ### Removed
 
@@ -1465,7 +1471,8 @@ rollback and deterministic stop order, `Run` hooks for workers, health
 checks, `Run` and `Shutdown` for graceful termination, and observability
 events.
 
-[Unreleased]: https://github.com/yandex/di/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/yandex/di/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/yandex/di/compare/v0.21.0...v1.0.0
 [0.21.0]: https://github.com/yandex/di/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/yandex/di/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/yandex/di/compare/v0.19.0...v0.19.1

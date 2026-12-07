@@ -138,10 +138,12 @@ cd benchmarks && go test -bench . -benchmem
 
 ## Versioning
 
-While the major version is 0, a minor bump may change behaviour.
+From 1.0.0 the module follows [semantic versioning](https://semver.org): a
+minor or patch release does not break a caller, and a change that would
+waits for a new major version, which Go imports under a new path.
 [CHANGELOG.md](CHANGELOG.md) and the
-[releases](https://github.com/yandex/di/releases) state whether an upgrade
-can break a caller.
+[releases](https://github.com/yandex/di/releases) say what each release
+changes.
 
 ## Contributing
 
