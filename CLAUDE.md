@@ -331,8 +331,10 @@ group is empty, as `All` returns). `Maybe`/`All` are the generic wrappers over
 those two; `arguments` is the only other caller. `Needs` matches a `Need` to a
 parameter **by type** — `Optional[T]` to a `T`, `AllOf[T]` to a `[]T` — so
 parameter order stays the constructor's business, and it rejects a `Need` that
-matches nothing, a parameter described twice, and `Needs` on a binding with no
-`wants` at all. A result merely assignable to `T` is accepted. Every
+matches nothing, a parameter described twice, and `Needs` on a binding `Wire`
+or `Wrap` did not register. `binding.declares`, set by those two, is the one
+test for a declared binding; a nil `wants` only means no parameters. A result
+merely assignable to `T` is accepted. Every
 registration method calls `register` directly, because `callsite` skips the two
 frames `register` tells it to — `TestRegistrationSiteNamesTheCaller` guards that
 count.
@@ -343,7 +345,11 @@ declared node is a binding *and* holder, as `Validate`'s `step` is, so a
 `Scoped` binding reached under two holders is drawn under both, and its
 "see above" names the holder (`seeAbove`).
 `declaredBy` reads only committed registrations (`peek`), so a root `Explain`
-cannot reject a child's pending batch. `Graph` lists built instances only.
+cannot reject a child's pending batch. A `Scoped` declarer is placed in the
+Explain scope when that scope resolves it, and in its own scope otherwise;
+`except` drops an instance only in its own holder, and `reaches` checks the
+declarer's parameters from that scope. A node is one line: `phaseWord` joins
+an error's lines (`oneLine`). `Graph` lists built instances only.
 `Modules` groups live bindings by `binding.module` into a `modulesReport`,
 resolving each binding's `wants` from its holder, and names keys by
 `reflect.Type.String()` (`*rand.Rand`, never the import path's last element)
@@ -403,7 +409,13 @@ what is missing is `Owed` rather than an error, unless `Provided` stubs say the
 scope is a leaf; `cyclesOnly` for a singleton reached from anything else, since
 its own turn reports what it misses. A stub is honoured on the `lenient` path
 only. A `Scoped` dependency is walked in the caller's mode under the same
-holder. Cycles are reported once, keyed by their members.
+holder. A cycle is reported once per set of members, each a (binding, holder)
+`step`, so the same keys cycling in two scopes are two errors, each naming its
+members' scopes and sites (`where()`), as every line does. A `Scoped`
+registration the validating scope shadows is skipped (`state.resolves`): its
+key resolves there to the scope's own, so it is never built there. What a
+wrapper there wraps, and every group member, is still walked. `frozenChain` is
+the freeze `Validate` and `Modules` share.
 
 **A key is served to a whole route.** `binding.used` protects the owner;
 `served` marks every scope between the resolver and that owner, so a scope in
@@ -668,7 +680,12 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   method name is not the Go one, so no lookup by name); a stream wrapper
   resolves `H` and passes it to the generated handler unchanged, since stream
   interceptors run outside it. `H` is
-  therefore built after every interceptor, the info's `Server` is nil, and a
+  therefore built after every interceptor, from a `*Call` the call scope
+  builds with a zero-parameter `Wire` over a slot (`nextCall`) that `resolve`
+  points at the handler's context first (`pointCall`). The info's `Server` is
+  nil, and so is a stream interceptor's `srv` on a `*grpc.Server`, which is
+  given a nil implementation; another `ServiceRegistrar` gets a zero `H`,
+  since grpchan's `HandlerMap` checks the type itself (`implementation`). A
   constructor's status is taken from inside the build error with
   `errors.AsType` so the client never sees the registration site. That rests
   on `grpc.MethodHandler` being the public contract it is documented as.
@@ -680,6 +697,18 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   does that first on every path a test can reach, but an instance built into
   a scope whose drain phase already ended is cancelled undrained, and `Serve`
   ignores its context.
+- **A request or call scope builds its `*http.Request` or `*Call` from a
+  slot, not a `Value`.** The middleware or interceptor fills the slot and puts
+  it on the context; `Handle` and `Register` point it at the request or
+  context they serve before resolving, so middleware between the adapter and
+  the handler is visible to constructors. It is a zero-parameter `Wire` over
+  the slot's `Load`, so the key stays declared and `Validate` in that scope
+  lists nothing unchecked. A key serves one value per scope, so a request or
+  call resolved before the point keeps the earlier one, and `di.FromContext`
+  users never get pointed; the adapters' package docs say so
+  (`TestHandleKeepsARequestResolvedBeforeIt`,
+  `TestRegisterKeepsACallResolvedBeforeIt`). The two adapters are one pattern
+  here too.
 - **`dihttp.Serve` takes every hook of the binding it is given**, so a user
   adds none; it reaches `Ready` through `Binding.Owner` (`digrpc.Serve`
   still calls the deprecated `Binding.Scope`, which is all its required di

@@ -49,6 +49,28 @@ below says plainly whether an upgrade can break a caller.
   `Event.Name`, where it shortened the import path to `*v2.Rand`.
 - A start failure reads `di: starting *app.DB (provided at wire.go:12): …`
   wherever it is reported, `Start` and a resolution that waited on it alike.
+- `dihttp.Handle` and `HandleFunc` build request-scoped services from the
+  request they serve. The middleware registered the request it was given,
+  so a `Scoped` constructor missed what middleware between it and the
+  router added: values that auth or tracing put in a copy's context, and
+  the path values `ServeMux` writes into the copy it routes. The request
+  scope now builds its `*http.Request` when first resolved, and `Handle`
+  points it at its own request first. A constructor sees something
+  different where such middleware runs. A request resolved in the scope
+  before `Handle` runs, and one resolved by a handler using
+  `di.FromContext`, are still the middleware's.
+- In `digrpc/v0.6.0`: a service `Register` resolves is built from a `*Call`
+  holding the context its handler is called with, as `Register`'s
+  documentation promised, so what an interceptor given after `ic.Options()`
+  adds is there for its constructors. A `*Call` resolved in the scope before
+  the handler runs is kept, and a service registered the plain way gets the
+  interceptor's context.
+- `Validate` reports each cycle as its own error, naming every member's
+  scope and site: `di: cycle: [*A *B] -> *A (*A in root, provided at
+  main.go:10; *B in root, provided at main.go:11)`. The same keys cycling in
+  two scopes used to be one error naming no site, so `Validation.Errors` can
+  hold more cycle errors than before. `errors.Is(err, di.ErrCycle)` is
+  unchanged.
 
 ### Deprecated
 
@@ -91,7 +113,24 @@ below says plainly whether an upgrade can break a caller.
   code names it; two keys that would read the same, `math/rand`'s and
   `math/rand/v2`'s, keep their import paths. Errors and `Explain` keep the
   full path.
-- In `digrpc/v0.5.1`: `Register` handed a nil `*Users`, or one inside the
+- `Validate` called from a scope that shadows an ancestor's `Scoped`
+  registration checked that registration as if the scope built it, so what
+  only it needs was reported as owed, or as an error with `Provided` stubs.
+  It now checks only what the scope resolves each key to, the registrations
+  a wrapper there wraps, and every group member.
+- `Validate`'s owed lines and stub errors for a `Scoped` registration named
+  its site but not its module, as the other lines do.
+- `Explain`'s "declared by" left out a `Scoped` declarer whose dependency
+  the explaining scope provides, the usual request handler. It now lists
+  the declarer in the scope it would be built in.
+- `Explain` printed a failed node's multi-line error, such as one from
+  `errors.Join`, across several lines and broke the tree. The lines are
+  joined with `; `.
+- In `digrpc/v0.6.0`: stream interceptors were handed a zero-value `*H` as
+  `srv` where a unary call's info names no server, so an interceptor that
+  type-asserted `srv` called methods on an empty struct. On a
+  `*grpc.Server` it is nil; another registrar is still given a zero `H`.
+- In `digrpc/v0.6.0`: `Register` handed a nil `*Users`, or one inside the
   service interface, to the generated handler, which dereferenced it. A
   typed nil is now the `codes.Internal` its documentation promises for a
   nil service.
