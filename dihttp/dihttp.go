@@ -110,7 +110,7 @@ func HandleFunc[H any](method func(H, http.ResponseWriter, *http.Request)) http.
 //
 //	dihttp.Serve(app.Wire[AdminServer](NewAdminServer))
 func Serve[S ~*http.Server](b di.Binding[S]) di.Binding[S] {
-	s := b.Scope()
+	s := b.Owner()
 	// An Eager binding is never Scoped, so it builds one server and this is
 	// its listener, handed from OnStart to the worker the start step launches.
 	var ln net.Listener

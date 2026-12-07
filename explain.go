@@ -62,12 +62,13 @@ type found struct {
 }
 
 // groupMembers lists the group registered for k across the scope chain, in
-// the order All resolves them.
+// the order All resolves them: the outermost scope first, each scope's
+// members in registration order.
 func (s *Scope) groupMembers(k key) []found {
 	var out []found
-	for st := s.st; st != nil; st = st.parent {
+	for _, st := range s.st.lineage() {
 		st.freeze()
-		for _, b := range st.reg.Load().groups[k] {
+		for _, b := range st.reg.Load().groups[k] { // immutable: freeze appends to a copy
 			out = append(out, found{b: b, owner: st})
 		}
 	}

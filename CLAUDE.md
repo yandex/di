@@ -250,14 +250,14 @@ lets `lookup`, `All` and the renderers read without the mutex.
 two.** A second registration of a key in one scope needs `override`, or it is a
 collision rejected naming both sites; an `override` with nothing in *this* scope
 to override is rejected too (a child shadows a parent without the marker). Then
-`used`, `resolving` and live `wrappers` — one embedded `guard` with one
-`against` check returning the end of the rejection sentence — and `served`,
+`used`, `resolving` and live `wraps` — one embedded `guard`, read by
+`binding.against`, which returns the end of the rejection sentence — and `served`,
 which stays on the scope because it is a fact about the scope that handed the
 key down. The nothing-to-override check is same-scope only: no two state mutexes
 are ever ordered against each other. `used` and `resolving` are read without a
 lock against a resolution that writes them without one, so their order is the
-guard: a freeze `claim`s `resolving` (0 to `replacing`) before `against` reads
-`used`, a resolution `hold`s (`resolving.Add(1)`) and then, for a binding found
+guard: a freeze locks `resolving` out (`lockOut`, 0 to `replacing`) before
+`against` reads `used`, a resolution `hold`s (`resolving.Add(1)`) and then, for a binding found
 by key, checks it still serves the key, and it stores `used` before counting
 itself out. Whichever side comes second sees the first; a resolution that loses
 waits on the owner's mutex, which the freeze holds, and looks the key up again
@@ -295,11 +295,13 @@ registration. Eagerness belongs to the *key* — it means the service exists by
 the time `Start` returns, so an `Override()` inherits it. `deriveEager` is the
 single place that decides it, and validates in the same loop.
 
-**One hook per step, rejected at the builder method.** `binding.once` is the
-one exception to `validate`'s rule that rejections wait for freeze: the field
-is written in the setter, so by freeze there is nothing left to compare. It
-names the second call with `callsite(1)` — one more frame count to keep right,
-pinned by `TestSecondHookNamesTheSecondCall`.
+**One hook per step, rejected at the builder method.** `binding.rejectSecond`
+is the one exception to `validate`'s rule that rejections wait for freeze: the
+field is written in the setter, so by freeze there is nothing left to compare.
+It names the second call with `callsite(1)` — one more frame count to keep
+right, pinned by `TestSecondHookNamesTheSecondCall`. A nil hook is rejected
+there too, by `Binding.hook`, as a nil constructor is by `Provide` and
+`function`.
 
 **A module is a label on the handle, not a scope.** `Use` calls each `Module`
 through a `Scope` view carrying the function's name; `register` stamps it on the
@@ -361,14 +363,16 @@ instance, which is fx's module-scoped `Decorate` with no new mechanism.
 `freeze` exempts a wrapper from the collision rule, applies the
 used/resolving/served guards as to an override, sets `scoped` from the inner
 there (the inner's own `Scoped()` may come later in the batch), and rejects an
-`Override` of a binding that still has `wrappers`. `wrappers` is a set, because
-sibling scopes wrap one parent registration independently; `teardown` removes
-the scope's own after storing `stopped`. A rejected batch keeps its wrappers on
-purpose. A committed `Override` retires every link of the chain registered in
-that scope down to the first wrapping an ancestor; a retired link releases its
-mark only once nothing live wraps it (`release`), and `unwrap` carries that down
-the chain. The set and `retired` are one immutable `wrapSet` behind an atomic
-pointer, replaced by CAS. A `Wrap` racing an `Override` of what it wraps is
+`Override` while any link it would replace — the chain registered in that
+scope, down to the first link wrapping an ancestor — has a wrapper outside
+that chain (`against` walks it; one rule however many links stand between).
+`wraps` is a set, because sibling scopes wrap one parent registration
+independently; `teardown` removes the scope's own after storing `stopped`, and
+`register` drops the mark of a `Wrap` queued under a stopped scope or
+ancestor, which nothing would tear down. A rejected batch keeps its wrappers
+on purpose. A committed `Override` drops the marks of the chain it replaced
+(`releaseReplaced`); the check above means nothing live composes over it. The
+set is an immutable slice behind an atomic pointer, replaced by CAS. A `Wrap` racing an `Override` of what it wraps is
 settled in `register`: the mark on the target is made in the owner's critical
 section, which a freeze holds from its claim to its commit, after checking
 there (`markAbove`) that the target still serves the key through the
@@ -677,8 +681,9 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   a scope whose drain phase already ended is cancelled undrained, and `Serve`
   ignores its context.
 - **`dihttp.Serve` takes every hook of the binding it is given**, so a user
-  adds none; it reaches `Ready` through `Binding.Scope`. It is generic over
-  the key, `S ~*http.Server`, because a key names one value per scope and a
+  adds none; it reaches `Ready` through `Binding.Owner` (`digrpc.Serve`
+  still calls the deprecated `Binding.Scope`, which is all its required di
+  has). It is generic over the key, `S ~*http.Server`, because a key names one value per scope and a
   second server needs a type of its own; the hooks convert back, and a
   constructor returning `*http.Server` serves such a key since `Wire`
   accepts an assignable result. `digrpc.Serve` is the same over
@@ -693,12 +698,12 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
 - **`dislog/` is the slog bridge for `Observe`** and imports nothing but
   `log/slog` and the library. `dislog.New` returns the `func(di.Event)` that
   `Observe` takes, not a `slog.Handler`. Failed steps log at Error with the site
-  attached; successful steps at Info, or wherever `Level` puts them. It shortens
-  a service name by composing `Event.Service` with `Event.Package`, which exists
-  because there is no correct way to parse a qualified type name back apart
-  (`path.Base` drops a pointer's `*` and cuts a generic name at the wrong dot).
-  `key.pkgPath` walks through pointers, mirroring `typeName`; the two must keep
-  agreeing.
+  attached; successful steps at Info, or wherever `Level` puts them. It logs
+  `Event.Name`, reflect's own spelling of the type, beside `Event.Package`:
+  there is no correct way to parse a qualified type name back apart, and the
+  last element of an import path is not the package's name (`math/rand/v2`,
+  `gopkg.in/yaml.v3`). `key.pkgPath` walks through pointers, mirroring
+  `typeName`; the two must keep agreeing.
 - **`benchmarks/` is where `samber/do` and `go.uber.org/dig` are dependencies.**
   Two of the three comparisons are like-for-like and one is not: dig has no typed
   accessor, so its warm number is `Invoke` reflecting on every call. Do not quote

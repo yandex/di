@@ -25,7 +25,7 @@ func wrapBy(s *Scope, inner *binding, at *state) (msg string) {
 
 // A Wrap whose target is overridden between its lookup and its mark is
 // rejected before it is queued, and holds no mark, whether the target was a
-// registration or a wrapper chain the Override retired, and whether it lives
+// registration or a wrapper chain the Override replaced, and whether it lives
 // in an ancestor or in the Wrap's own scope. Wrap's two steps are taken by
 // hand to put the Override between them. (#52)
 func TestWrapLosingARaceToAnOverrideIsRejected(t *testing.T) {
@@ -55,7 +55,7 @@ func TestWrapLosingARaceToAnOverrideIsRejected(t *testing.T) {
 				t.Fatalf("got %q, want a rejection naming the Override", msg)
 			}
 			for x := inner; x != nil; x = x.inner {
-				if x.wrapper() != nil {
+				if x.wrapperBesides(nil) != nil {
 					t.Fatalf("%s kept a mark after the rejection", x.where())
 				}
 			}
@@ -94,7 +94,7 @@ func TestWrapRejectsARegistrationLandingInItsOwnScope(t *testing.T) {
 	if msg := wrapBy(child, inner, at); !strings.Contains(msg, own.b.site) {
 		t.Fatalf("got %q, want a rejection naming the child's registration", msg)
 	}
-	if inner.wrapper() != nil {
+	if inner.wrapperBesides(nil) != nil {
 		t.Fatal("the rejected wrapper kept its mark on the root's registration")
 	}
 }

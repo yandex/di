@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 )
 
@@ -48,5 +51,21 @@ func TestOnlyCancellation(t *testing.T) {
 		if got := onlyCancellation(c.err); got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// An abort that escapes, as Get's does from a constructor's goroutine, crashes
+// with its message rather than an address. (pre-1.0 review)
+func TestEscapedAbortPrintsItsError(t *testing.T) {
+	if os.Getenv("DI_ESCAPED_ABORT") == "1" {
+		done := make(chan struct{})
+		go func() { panic(abort{errors.New("di: *app.DB: not provided")}) }()
+		<-done
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEscapedAbortPrintsItsError$")
+	cmd.Env = append(os.Environ(), "DI_ESCAPED_ABORT=1")
+	out, _ := cmd.CombinedOutput()
+	if !strings.Contains(string(out), "panic: di: *app.DB: not provided") {
+		t.Fatalf("crash output:\n%s", out)
 	}
 }

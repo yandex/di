@@ -659,9 +659,11 @@ mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 })
 ```
 
-`All` builds members not built yet. Members keep their own lifetimes and
-hooks. A plain registration of the same type is neither shadowed by the
-group nor part of it.
+`All` builds members not built yet, and lists them outermost scope first,
+each scope's in registration order, so middleware registered in the root
+wraps before a request scope's. Members keep their own lifetimes and hooks.
+A plain registration of the same type is neither shadowed by the group nor
+part of it.
 
 A constructor takes the group as a plain slice, and `Needs` says which
 parameter it is:

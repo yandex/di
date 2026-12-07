@@ -679,3 +679,131 @@ func TestPanickingTeardownHooksAreReported(t *testing.T) {
 		})
 	}
 }
+
+// A Stop whose context is already done, of a scope whose teardown has
+// finished, reports that teardown's result: a select would pick the done
+// context half the time. (pre-1.0 review)
+func TestStopOfAStoppedScopeIgnoresItsDoneContext(t *testing.T) {
+	for range 200 {
+		s := di.New()
+		if err := s.Stop(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := s.Stop(ctx); err != nil {
+			t.Fatalf("a second Stop of a finished scope: %v", err)
+		}
+	}
+}
+
+// A worker that has returned holds nothing, so a Stop whose context is
+// already done releases the service before returning and reports no missed
+// deadline. (pre-1.0 review)
+func TestStopDoesNotWaitForAReturnedWorker(t *testing.T) {
+	for range 200 {
+		var stopped atomic.Bool
+		returned := make(chan struct{})
+		s := di.New()
+		s.Value(&DB{}).Eager().
+			Go(func(context.Context, *DB) error { close(returned); return nil }).
+			OnStop(func(context.Context, *DB) error { stopped.Store(true); return nil })
+		if err := s.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		<-returned
+		time.Sleep(time.Millisecond) // the worker's goroutine closes its done channel after returning
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := s.Stop(ctx); err != nil {
+			t.Fatalf("a returned worker reported as outstanding: %v", err)
+		}
+		if !stopped.Load() {
+			t.Fatal("Stop returned before OnStop ran")
+		}
+	}
+}
+
+// A root whose drain hook overruns Stop's deadline reports that once; the
+// child its sweep drained adds nothing. (pre-1.0 review)
+func TestOverrunningDrainDoesNotBlameADrainedChild(t *testing.T) {
+	for range 100 {
+		s := di.New()
+		s.Value(&DB{}).Eager().OnDrain(func(ctx context.Context, _ *DB) error {
+			<-ctx.Done()
+			return nil
+		})
+		s.Child("request")
+		if err := s.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		err := s.Stop(ctx)
+		cancel()
+		if err != nil && strings.Contains(err.Error(), "scope request") {
+			t.Fatalf("Stop blamed the drained child: %v", err)
+		}
+	}
+}
+
+// A build undone because its scope stopped while the constructor ran gets a
+// live context for its OnStop, as every other deferred release does: under
+// Run, the context Stop recorded is cancelled once Stop returns.
+// (pre-1.0 review)
+func TestLateBuildIsReleasedWithALiveContext(t *testing.T) {
+	building, finish := make(chan struct{}), make(chan struct{})
+	stopErr := make(chan error, 1)
+	s := di.New()
+	s.Provide(func(*di.Scope) *DB { close(building); <-finish; return &DB{} }).
+		OnStop(func(ctx context.Context, _ *DB) error { stopErr <- ctx.Err(); return nil })
+	resolved := make(chan error, 1)
+	go func() { _, err := s.Resolve[*DB](); resolved <- err }()
+	<-building
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	if err := s.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cancel() // as Run does once Stop returns
+	close(finish)
+
+	select {
+	case err := <-resolved:
+		if !errors.Is(err, di.ErrStopped) {
+			t.Fatalf("late resolution: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("late resolution did not return")
+	}
+	select {
+	case err := <-stopErr:
+		if err != nil {
+			t.Fatalf("the late build's OnStop ran with a done context: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnStop never ran")
+	}
+}
+
+// A hook that panics with an error, as Get does at top level, fails its step
+// with that error's chain intact. (pre-1.0 review)
+func TestHookPanicKeepsTheErrorChain(t *testing.T) {
+	s := di.New()
+	s.Value(&DB{}).Eager().OnStart(func(context.Context, *DB) error {
+		s.Get[*Repo]()
+		return nil
+	})
+	if err := s.Start(t.Context()); !errors.Is(err, di.ErrNotProvided) {
+		t.Fatalf("Start: %v, want ErrNotProvided in its chain", err)
+	}
+}
+
+// A constructor that panics with an error fails its build with that error's
+// chain intact. (pre-1.0 review)
+func TestConstructorPanicKeepsTheErrorChain(t *testing.T) {
+	s := di.New()
+	s.Provide(func(*di.Scope) *DB { s.Get[*Repo](); return &DB{} }) // through the captured outer scope
+	if _, err := s.Resolve[*DB](); !errors.Is(err, di.ErrNotProvided) {
+		t.Fatalf("Resolve: %v, want ErrNotProvided in its chain", err)
+	}
+}

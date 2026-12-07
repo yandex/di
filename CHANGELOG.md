@@ -17,15 +17,69 @@ below says plainly whether an upgrade can break a caller.
   constructor with functional options directly. Without `Needs`, a missing
   `[]T` says how to fill it, at resolution and in `Validate`. Nothing that
   registered before is affected: a variadic constructor used to be rejected.
+- `Event.Name` is the service as Go code spells it, `*rand.Rand` for
+  `math/rand/v2`'s `Rand`, beside `Event.Service`'s full path.
+- `Binding.Owner` returns the scope a binding was registered through.
+
+### Changed
+
+- **Group order.** `All`, an `AllOf` parameter and `Explain` list a group's
+  members outermost scope first, each scope's in registration order. They
+  used to list the innermost scope's first, so a request scope's middleware
+  ran before the root's. Code that relied on that order changes behaviour.
+- **One rule for overriding a wrapped chain.** An `Override` is rejected
+  while a wrapper in a live scope composes over any link of the chain it
+  would replace. It used to look only at the newest link, so a second
+  wrapper in the same scope let an `Override` through that the first alone
+  was refused, and the descendant went on serving the replaced chain.
+- `StopTimeout` of zero or less takes the bound off, as `StartTimeout`'s
+  does. It used to stop with a context that had already expired, so every
+  worker was reported as outstanding and `Run` returned before any `OnStop`
+  had run.
+- `Run` lets a second signal during the start cancel the start's context, as
+  one during the stop cancels the stop's. Both used to be held until the
+  start finished, so a start hook waiting on its context kept the process
+  alive for up to `StartTimeout`, or for good with `StartTimeout(0)`.
+- Observers see a build or start once the step has settled, so an observer
+  may resolve the service it is told about; that used to deadlock. A panic in
+  an observer is recovered and dropped: it used to escape the step, leaving
+  later `Stop` calls waiting for ever, a start step unsettled, or a value
+  served that was never started or stopped.
+- `dislog` logs `service=*rand.Rand` for `math/rand/v2`'s `Rand`, from
+  `Event.Name`, where it shortened the import path to `*v2.Rand`.
+- A start failure reads `di: starting *app.DB (provided at wire.go:12): …`
+  wherever it is reported, `Start` and a resolution that waited on it alike.
+
+### Deprecated
+
+- `Binding.Scope`: use `Binding.Owner`. One letter away from `Scoped`,
+  `.Scope()` compiled where `.Scoped()` was meant and left a service shared
+  across requests.
 
 ### Fixed
 
+- A `Stop` whose context had expired reported finished work as still
+  running about half the time, as a `select` picks between two ready
+  channels at random: a second `Stop` of a stopped scope failed, a worker
+  that had returned was reported as outstanding and its `OnStop` deferred
+  past `Run`'s return, and a child the parent had drained was blamed. A
+  finished step now wins.
+- A build undone because its scope stopped while the constructor ran got
+  `Stop`'s own context for its `OnStop`, which `Run` cancels as `Stop`
+  returns. Like every release deferred past `Stop`, it now runs with the
+  deadline dropped.
+- A hook or constructor that panicked with an error, as `Get` does at top
+  level, failed with the error formatted into a string, so `errors.Is(err,
+  di.ErrNotProvided)` was false. The chain is kept.
+- `Get` misused from a goroutine a constructor started crashed the process
+  with `panic: (di.abort) 0x…`. It now prints the error.
+- A `Wrap` registered in a child made after its parent stopped marked the
+  ancestor's registration for good, so the ancestor could never override
+  it. A `Wrap` under a stopped ancestor leaves no mark.
 - `Wire` and `Wrap` accepted a nil function of the right type,
   `(func() *DB)(nil)`, which `Validate` passed and the build failed on with
-  a reflect panic. It is rejected at registration, as `nil` itself was.
-
-### Fixed
-
+  a reflect panic, and `Provide` and every hook method accepted `nil`. Each
+  is rejected at registration.
 - `Explain` drew an unbuilt `Scoped` service once per binding, so the same
   service reached under a second holder read "see above", hiding a
   dependency missing there that `Validate` reported. A declared node is now

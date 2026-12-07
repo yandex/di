@@ -109,11 +109,11 @@ func (st *state) freeze() {
 	}
 
 	cur := st.reg.Load()
-	var replaced []*binding // chains an Override replaces, retired on commit
-	var claimed []*binding  // held off resolution until the batch commits or fails
+	var replaced []*binding  // chains an Override replaces, released on commit
+	var lockedOut []*binding // held off resolution until the batch commits or fails
 	defer func() {
-		for _, b := range claimed {
-			b.unclaim()
+		for _, b := range lockedOut {
+			b.letIn()
 		}
 	}()
 	index := maps.Clone(cur.index)
@@ -130,7 +130,7 @@ func (st *state) freeze() {
 			groups[b.key] = append(slices.Clone(groups[b.key]), b)
 		} else {
 			prev := index[b.key]
-			st.admit(b, prev, &claimed)
+			st.admit(b, prev, &lockedOut)
 			if prev != nil && b.inner == nil {
 				replaced = append(replaced, prev)
 			}
@@ -142,15 +142,15 @@ func (st *state) freeze() {
 
 	st.reg.Store(&registry{index: index, groups: groups, all: all, eager: eager})
 	// Not before the commit: a rejected batch keeps every mark it made.
-	st.retireReplaced(replaced)
+	st.releaseReplaced(replaced)
 	st.pending = nil
 	st.hasPending.Store(false)
 }
 
 // admit panics if b cannot take its key in this scope from prev, what serves
-// the key so far in the batch, or nil. A claim on prev goes into claimed
-// before anything is rejected, so freeze releases it whatever happens.
-func (st *state) admit(b, prev *binding, claimed *[]*binding) {
+// the key so far in the batch, or nil. prev, once locked out, goes into
+// lockedOut before anything is rejected, so freeze lets it in whatever happens.
+func (st *state) admit(b, prev *binding, lockedOut *[]*binding) {
 	switch {
 	case prev != nil && !b.override && b.inner == nil:
 		// A later registration winning silently would let one module reroute
@@ -170,9 +170,9 @@ func (st *state) admit(b, prev *binding, claimed *[]*binding) {
 		}
 		var why string
 		switch {
-		case prev.claim():
-			*claimed = append(*claimed, prev)
-			why = prev.against(b)
+		case prev.lockOut():
+			*lockedOut = append(*lockedOut, prev)
+			why = prev.against(b, st)
 		case prev.used.Load():
 			why = "it has already been resolved"
 		default:
@@ -191,20 +191,18 @@ func (st *state) admit(b, prev *binding, claimed *[]*binding) {
 	}
 }
 
-// retireReplaced retires the chains a committed batch's Overrides replaced,
-// which never serve from this scope again. Every link registered here is
-// retired, down to the first that wraps an ancestor's registration, whose
-// chain is intact; a retired link releases what it wraps only once nothing
-// live wraps it.
-func (st *state) retireReplaced(replaced []*binding) {
+// releaseReplaced drops the marks of the chains a committed batch's
+// Overrides replaced, which never serve again: every link registered here,
+// down to the first that wraps an ancestor's registration, which serves on.
+// admit has checked that nothing outside a chain wraps any of its links.
+func (st *state) releaseReplaced(replaced []*binding) {
 	for _, prev := range replaced {
 		for r := prev; r.inner != nil; r = r.inner {
-			r.retire() // only a wrapper's flag is ever read, so a plain registration is not marked
+			r.inner.dropWrapper(r)
 			if r.innerAt != st {
 				break
 			}
 		}
-		prev.release()
 	}
 }
 
@@ -249,6 +247,16 @@ func (st *state) descendsFrom(anc *state) bool {
 	return false
 }
 
+// lineage is the scope chain from the root down to st.
+func (st *state) lineage() []*state {
+	var out []*state
+	for ; st != nil; st = st.parent {
+		out = append(out, st)
+	}
+	slices.Reverse(out)
+	return out
+}
+
 // isStopped reports whether this scope or an ancestor has stopped.
 func (st *state) isStopped() bool {
 	for ; st != nil; st = st.parent {
@@ -276,7 +284,7 @@ func (st *state) startRecord() *startRec {
 }
 
 // runContext walks up to the nearest state Start was called on. running
-// reports whether that Start has passed its hook phase; it is never true with
+// reports whether that Start has reached its hook phase; it is never true with
 // a nil ctx, since start records the context before setting the flag.
 func (st *state) runContext() (ctx context.Context, running bool) {
 	for ; st != nil; st = st.parent {

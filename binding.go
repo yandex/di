@@ -61,11 +61,11 @@ func (b *binding) holderIn(owner, resolving *state) *state {
 	return owner
 }
 
-// once rejects a second registration of a hook the binding already carries:
-// a binding has one of each, so assigning over the first would drop work the
-// caller asked for. Unlike validate this cannot wait for freeze — the field
-// is written here — so it names the site of the second call.
-func (b *binding) once(what string, cur func(context.Context, any) error, at string) {
+// rejectSecond rejects a second registration of a hook the binding already
+// carries: a binding has one of each, so assigning over the first would drop
+// work the caller asked for. Unlike validate this cannot wait for freeze — the
+// field is written here — so it names the site of the second call.
+func (b *binding) rejectSecond(what string, cur func(context.Context, any) error, at string) {
 	if cur != nil {
 		panic(fmt.Sprintf("di: %s (provided at %s): a second %s is registered at %s; one binding has one %s", b.key, b.where(), what, at, what))
 	}
@@ -97,8 +97,9 @@ func (b *binding) validate() {
 }
 
 // Binding is the typed handle returned by Provide, Value, Wire and Wrap. Its
-// methods refine the registration; they must be called before the first
-// resolution from this scope, and each hook at most once.
+// methods refine the registration; they must be called before the scope
+// commits its registrations, which its first resolution, Start, Validate,
+// Explain or Modules does, and each hook at most once.
 type Binding[T any] struct {
 	s *Scope
 	b *binding
@@ -121,26 +122,33 @@ func (s *Scope) register(k key, build func(*Scope) any, init func(*binding)) *bi
 		if why := s.st.admitWrapLocked(b); why != "" {
 			s.st.mu.Unlock()
 			if b.innerAt != s.st {
-				b.inner.unwrap(b)
+				b.inner.dropWrapper(b)
 			}
 			b.rejectWrap(why)
 		}
 	}
 	s.st.pending = append(s.st.pending, b)
 	s.st.hasPending.Store(true)
-	stopped := s.st.stopped.Load()
+	stopped := s.st.isStopped()
 	s.st.mu.Unlock()
 	if stopped && b.inner != nil {
-		// teardown collected the scope's wrappers before this one was queued,
-		// and a stopped scope never serves the key, so drop the mark here.
-		b.inner.unwrap(b)
+		// A stopped scope never serves the key, and its teardown collected
+		// its wrappers before this one was queued, or never will, for a scope
+		// made under a stopped one: drop the mark here.
+		b.inner.dropWrapper(b)
 	}
 	return b
 }
 
 // Provide registers a lazily built singleton. T is inferred from the
-// constructor's return type; dependencies are pulled with s.Get[...]().
+// constructor's return type; dependencies are pulled with s.Get[...]()
+// through the Scope the constructor is handed, never one it captured. A panic
+// in ctor fails the build, and every later resolution of it, with that panic
+// as the error, a configuration rejection the constructor runs into included.
 func (s *Scope) Provide[T any](ctor func(*Scope) T) Binding[T] {
+	if ctor == nil {
+		panic(fmt.Sprintf("di: Provide[%s]: constructor is nil", typeName(reflect.TypeFor[T]())))
+	}
 	return Binding[T]{s, s.register(key{t: reflect.TypeFor[T]()}, func(s *Scope) any { return ctor(s) }, nil)}
 }
 
@@ -168,7 +176,10 @@ func callsite(skip int) string {
 // resolve it, so lifetimes, cycles, hooks and error paths are the same; what
 // Wire adds is that the dependencies are known at registration. A variadic
 // ...T is a []T parameter like any other, which Needs fills with the group
-// for T. A non-nil error from ctor aborts the build as s.Must does.
+// for T, and a context.Context parameter is a key like any other, served only
+// if something provides one: a constructor that needs the context Start was
+// given reads Scope.Context from a Provide closure. A non-nil error from ctor
+// aborts the build as s.Must does.
 //
 // T is spelled out because it cannot be inferred from an untyped argument. A
 // result merely assignable to T is accepted, so a concrete constructor may
@@ -252,7 +263,7 @@ func servesThrough(b, inner *binding) bool {
 }
 
 // markAbove marks what this wrapper wraps in an ancestor, in that owner's
-// critical section, which a freeze holds from its claim to its commit: an
+// critical section, which a freeze holds from its lockOut to its commit: an
 // Override that committed first shows in the owner's registry and the Wrap is
 // rejected, and one deciding later sees the mark. The committed registry only,
 // since a pending Override may yet be refused. The target still serves if the
@@ -320,61 +331,62 @@ type guard struct {
 	// over its own key and resolves the replacement would otherwise hand the
 	// nested call the new value and the outer call the old one. A freeze
 	// deciding whether to replace or wrap the binding holds it at replacing,
-	// so the claim and a resolution's count are one variable: whichever comes
+	// so the lockout and a resolution's count are one variable: whichever comes
 	// second sees the first.
 	resolving atomic.Int32
 
-	// wraps holds the Wraps bound to this binding whose scopes are still
-	// alive, in registration order, and whether the binding is retired. Wrap
-	// adds itself; the scope that registered a wrapper removes it as it stops.
+	// wraps holds the Wraps bound to this binding that can still serve, in
+	// registration order: Wrap adds itself, and the scope that registered a
+	// wrapper removes it as it stops, as does the Override that replaces it.
 	// It is a set because sibling scopes wrap one parent registration
-	// independently, and one stopping must not release the others.
-	//
-	// retired is set on a wrapper in a chain an Override replaced. It never
-	// serves from its own scope again, but a live wrapper in a descendant may
-	// still compose over it, so it keeps its mark on what it wraps until
-	// nothing wraps it; see release.
-	//
-	// Both change rarely, so they are one immutable wrapSet, nil for a binding
-	// nobody has wrapped or retired.
-	wraps atomic.Pointer[wrapSet]
+	// independently, and one stopping must not release the others. It
+	// changes rarely, so it is an immutable slice, nil while empty.
+	wraps atomic.Pointer[[]*binding]
 }
 
-// against says why replacer may not replace or wrap the guarded registration,
+// against says why replacer may not replace or wrap b, a registration in st,
 // or returns "" when nothing stops it. The reasons read as the end of a
 // sentence: "cannot be overridden at wire.go:9: it has already been resolved".
-func (g *guard) against(replacer *binding) string {
-	if g.used.Load() {
+func (b *binding) against(replacer *binding, st *state) string {
+	if b.used.Load() {
 		return "it has already been resolved"
 	}
-	if replacer.inner == nil {
-		// An Override, not a Wrap: a wrapper over this registration would go
-		// on serving a value built from something nothing else can reach.
-		if w := g.wrapper(); w != nil {
+	if replacer.inner != nil {
+		return ""
+	}
+	// An Override replaces every link of b's chain registered in st, so a
+	// wrapper over any of them from outside the chain would go on serving a
+	// value built from something nothing else can reach.
+	var above *binding
+	for r := b; ; r = r.inner {
+		if w := r.wrapperBesides(above); w != nil {
 			return "it is wrapped at " + w.where()
 		}
+		if r.inner == nil || r.innerAt != st {
+			return ""
+		}
+		above = r
 	}
-	return ""
 }
 
 // replacing is what a freeze holds resolving at while it decides; far enough
 // below zero that no count of resolutions brings it back up.
 const replacing = math.MinInt32 / 2
 
-// claim holds off new resolutions while a freeze decides whether to replace
+// lockOut holds off new resolutions while a freeze decides whether to replace
 // or wrap the guarded registration, and fails if one is in flight. used is
 // read after it, so a resolution that finished first is seen by against.
-func (g *guard) claim() bool { return g.resolving.CompareAndSwap(0, replacing) }
+func (g *guard) lockOut() bool { return g.resolving.CompareAndSwap(0, replacing) }
 
-// unclaim ends a claim.
-func (g *guard) unclaim() { g.resolving.Add(-replacing) }
+// letIn ends a lockOut.
+func (g *guard) letIn() { g.resolving.Add(-replacing) }
 
 // hold counts a resolution of b in, so no freeze replaces or wraps b until it
-// is counted out. While a freeze in owner has b claimed, it waits for that
+// is counted out. While a freeze in owner has b locked out, it waits for that
 // freeze to decide. A binding found by key is held only if it still serves
 // the key, and otherwise the caller looks the key up again. One reached
 // another way, as a group member or what a wrapper wraps, is never replaced:
-// a claim on it is a same-scope Wrap's, and an Override of it is rejected.
+// a lockout of it is a same-scope Wrap's, and an Override of it is rejected.
 func (b *binding) hold(owner *state, byKey bool) bool {
 	for {
 		if b.resolving.Add(1) > 0 {
@@ -385,7 +397,7 @@ func (b *binding) hold(owner *state, byKey bool) bool {
 			return false
 		}
 		b.resolving.Add(-1)
-		owner.mu.Lock() // the freeze that claimed b holds it until it has decided
+		owner.mu.Lock() // the freeze that locked b out holds it until it has decided
 		replaced := byKey && owner.reg.Load().index[b.key] != b
 		owner.mu.Unlock()
 		if replaced {
@@ -394,26 +406,18 @@ func (b *binding) hold(owner *state, byKey bool) bool {
 	}
 }
 
-// wrapSet is a guard's wrappers and retired flag. It is never written after
-// it is stored.
-type wrapSet struct {
-	wrappers []*binding
-	retired  bool
-}
-
-// update replaces the guard's wrapSet with what f makes of the current one,
-// retrying if another update landed first. f must not modify the slice it is
-// given. An empty, unretired set is stored as nil.
-func (g *guard) update(f func(cur wrapSet) wrapSet) {
+// update replaces the guard's wrappers with what f makes of them, retrying if
+// another update landed first. f must not modify the slice it is given.
+func (g *guard) update(f func(cur []*binding) []*binding) {
 	for {
 		old := g.wraps.Load()
-		var cur wrapSet
+		var cur []*binding
 		if old != nil {
 			cur = *old
 		}
 		next := f(cur)
-		var p *wrapSet
-		if len(next.wrappers) > 0 || next.retired {
+		var p *[]*binding
+		if len(next) > 0 {
 			p = &next
 		}
 		if g.wraps.CompareAndSwap(old, p) {
@@ -424,61 +428,27 @@ func (g *guard) update(f func(cur wrapSet) wrapSet) {
 
 // addWrapper records a Wrap bound to the guarded registration.
 func (g *guard) addWrapper(w *binding) {
-	g.update(func(cur wrapSet) wrapSet {
-		cur.wrappers = append(slices.Clip(cur.wrappers), w)
-		return cur
-	})
+	g.update(func(cur []*binding) []*binding { return append(slices.Clip(cur), w) })
 }
 
 // dropWrapper forgets a Wrap that can no longer serve. A wrapper is added
 // before anything can drop it, so one not in the set was dropped already.
 func (g *guard) dropWrapper(w *binding) {
-	if s := g.wraps.Load(); s == nil || !slices.Contains(s.wrappers, w) {
+	if p := g.wraps.Load(); p == nil || !slices.Contains(*p, w) {
 		return
 	}
-	g.update(func(cur wrapSet) wrapSet {
-		cur.wrappers = slices.DeleteFunc(slices.Clone(cur.wrappers), func(x *binding) bool { return x == w })
-		return cur
+	g.update(func(cur []*binding) []*binding {
+		return slices.DeleteFunc(slices.Clone(cur), func(x *binding) bool { return x == w })
 	})
 }
 
-// retire marks the guarded registration as a wrapper in a chain an Override
-// replaced.
-func (g *guard) retire() {
-	g.update(func(cur wrapSet) wrapSet {
-		cur.retired = true
-		return cur
-	})
-}
-
-// isRetired reports whether retire was called.
-func (g *guard) isRetired() bool {
-	s := g.wraps.Load()
-	return s != nil && s.retired
-}
-
-// unwrap forgets w, a wrapper bound to b that can no longer serve, and lets b
-// go too if b was retired and w was the last thing keeping it.
-func (b *binding) unwrap(w *binding) {
-	b.dropWrapper(w)
-	b.release()
-}
-
-// release drops the mark a retired binding holds on what it wraps once nothing
-// live wraps it, and carries on down the chain while each link is retired and
-// unwrapped in turn. A link still wrapped keeps its mark: the wrapper over it
-// composes over everything below.
-func (b *binding) release() {
-	for r := b; r.inner != nil && r.isRetired() && r.wrapper() == nil; r = r.inner {
-		r.inner.dropWrapper(r)
-	}
-}
-
-// wrapper returns the first live Wrap bound to the guarded registration, or
-// nil.
-func (g *guard) wrapper() *binding {
-	if s := g.wraps.Load(); s != nil && len(s.wrappers) > 0 {
-		return s.wrappers[0]
+// wrapperBesides returns the first Wrap bound to the guarded registration
+// other than skip, or nil.
+func (g *guard) wrapperBesides(skip *binding) *binding {
+	if p := g.wraps.Load(); p != nil {
+		if i := slices.IndexFunc(*p, func(w *binding) bool { return w != skip }); i >= 0 {
+			return (*p)[i]
+		}
 	}
 	return nil
 }
@@ -492,8 +462,11 @@ var errorType = reflect.TypeFor[error]()
 // be a function".
 func function(name, role string, fn any, served reflect.Type) (invoke func([]reflect.Value) []reflect.Value, ft reflect.Type, fails bool) {
 	fv := reflect.ValueOf(fn)
-	if !fv.IsValid() || fv.Kind() != reflect.Func || fv.IsNil() {
+	switch {
+	case !fv.IsValid() || fv.Kind() != reflect.Func:
 		panic(fmt.Sprintf("di: %s: %s must be a function, got %T", name, role, fn))
+	case fv.IsNil():
+		panic(fmt.Sprintf("di: %s: %s is nil", name, role))
 	}
 	ft = fv.Type()
 	switch {
@@ -645,7 +618,8 @@ func (b Binding[T]) edit(f func(*binding)) Binding[T] {
 	b.s.st.mu.Lock()
 	defer b.s.st.mu.Unlock()
 	if b.s.st.reg.Load() != emptyRegistry && !slices.Contains(b.s.st.pending, b.b) {
-		panic(fmt.Sprintf("di: %s (provided at %s) modified after the scope was first resolved", b.b.key, b.b.where()))
+		panic(fmt.Sprintf("di: %s (provided at %s) modified after scope %s committed its registrations, which its first resolution, Start, Validate, Explain or Modules does",
+			b.b.key, b.b.where(), b.s.st.name))
 	}
 	f(b.b)
 	return b
@@ -701,8 +675,9 @@ func Optional[T any]() Need {
 }
 
 // AllOf is a Need for a []T parameter, or a variadic ...T, holding the group
-// for T, as Scope.All resolves it: every member across the scope chain, in
-// build order, and nothing at all when the group is empty.
+// for T, as Scope.All resolves it: every member across the scope chain, the
+// outermost scope's first and each scope's in registration order, and nothing
+// at all when the group is empty.
 func AllOf[T any]() Need {
 	return Need{k: key{t: reflect.TypeFor[T]()}, kind: wantGroup}
 }
@@ -816,9 +791,10 @@ func (b Binding[T]) Eager() Binding[T] { return b.edit(func(b *binding) { b.eage
 // one hook.
 func (b Binding[T]) OnStart(f func(context.Context, T) error) Binding[T] {
 	at := callsite(1)
+	h := b.hook("OnStart hook", f, at)
 	return b.edit(func(b *binding) {
-		b.once("OnStart hook", b.onStart, at)
-		b.onStart = func(ctx context.Context, v any) error { return f(ctx, as[T](v)) }
+		b.rejectSecond("OnStart hook", b.onStart, at)
+		b.onStart = h
 	})
 }
 
@@ -833,24 +809,28 @@ func (b Binding[T]) OnStart(f func(context.Context, T) error) Binding[T] {
 // A binding has one OnDrain, and a second is rejected.
 func (b Binding[T]) OnDrain(f func(context.Context, T) error) Binding[T] {
 	at := callsite(1)
+	h := b.hook("OnDrain hook", f, at)
 	return b.edit(func(b *binding) {
-		b.once("OnDrain hook", b.onDrain, at)
-		b.onDrain = func(ctx context.Context, v any) error { return f(ctx, as[T](v)) }
+		b.rejectSecond("OnDrain hook", b.onDrain, at)
+		b.onDrain = h
 	})
 }
 
 // OnStop releases the service, in reverse build order, once its drain step
 // and its child scopes are done. It runs when OnStart succeeded, or when there
-// is no OnStart to pair with, in which case it is a plain destructor; a
-// service whose start step failed is not stopped.
+// is no start step to pair with, in which case it is a plain destructor: the
+// binding has no OnStart, or Start was never called on its scope or an
+// ancestor, so OnStop runs although OnStart did not. A service whose start
+// step failed is not stopped.
 //
 // A binding has one OnStop, and a second is rejected: release everything the
 // service holds in one hook, so the order within it is the caller's.
 func (b Binding[T]) OnStop(f func(context.Context, T) error) Binding[T] {
 	at := callsite(1)
+	h := b.hook("OnStop hook", f, at)
 	return b.edit(func(b *binding) {
-		b.once("OnStop hook", b.onStop, at)
-		b.onStop = func(ctx context.Context, v any) error { return f(ctx, as[T](v)) }
+		b.rejectSecond("OnStop hook", b.onStop, at)
+		b.onStop = h
 	})
 }
 
@@ -872,12 +852,26 @@ func (b Binding[T]) OnStop(f func(context.Context, T) error) Binding[T] {
 // already tied to the service's.
 func (b Binding[T]) Go(f func(context.Context, T) error) Binding[T] {
 	at := callsite(1)
+	h := b.hook("Go worker", f, at)
 	return b.edit(func(b *binding) {
-		b.once("Go worker", b.worker, at)
-		b.worker = func(ctx context.Context, v any) error { return f(ctx, as[T](v)) }
+		b.rejectSecond("Go worker", b.worker, at)
+		b.worker = h
 	})
 }
 
-// Scope returns the scope the binding was registered through, for code that
+// hook erases T from a hook, rejecting a nil one at the call that passed it.
+func (b Binding[T]) hook(what string, f func(context.Context, T) error, at string) func(context.Context, any) error {
+	if f == nil {
+		panic(fmt.Sprintf("di: %s (provided at %s): the %s registered at %s is nil", b.b.key, b.b.where(), what, at))
+	}
+	return func(ctx context.Context, v any) error { return f(ctx, as[T](v)) }
+}
+
+// Owner returns the scope the binding was registered through, for code that
 // adds hooks needing it, such as a worker waiting on Ready.
+func (b Binding[T]) Owner() *Scope { return b.s }
+
+// Scope returns the scope the binding was registered through.
+//
+// Deprecated: Use Owner, which cannot be mistaken for Scoped.
 func (b Binding[T]) Scope() *Scope { return b.s }

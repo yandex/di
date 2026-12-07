@@ -4,6 +4,7 @@ package di
 // build step of an instance, and the entry points that resolve by type.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -17,6 +18,10 @@ import (
 // Resolve, Start or Run and becomes that call's error; a top-level Get panics
 // with the plain error instead.
 type abort struct{ err error }
+
+// String is what the runtime prints for an abort that escapes, as Get's does
+// from a goroutine a constructor started.
+func (a abort) String() string { return a.err.Error() }
 
 // resolver is one node of a resolution path: what is being resolved and the
 // node that needed it. The path is a linked list because a constructor may
@@ -570,41 +575,50 @@ func (in *instance) fail(holder *state, err error) {
 
 // materialise builds an instance, once. A failure is recorded on the instance
 // rather than unwound, so every later resolution reports it identically, and
-// the instance is settled on the way out whatever happened.
+// the instance is settled on the way out whatever happened. Its events are
+// emitted after that, so an observer resolving it does not wait on itself.
 func (s *Scope) materialise(in *instance, holder *state) {
-	defer in.settle(holder)
-	if err := s.construct(in, holder); err != nil {
+	var evs []Event
+	defer func() {
+		in.settle(holder)
+		holder.emit(evs...)
+	}()
+	t0 := time.Now()
+	err := s.construct(in, holder)
+	evs = append(evs, holder.event(EventBuild, in.b, t0, err))
+	switch {
+	case err != nil:
 		in.fail(holder, err)
-		return
+	case in.publish(holder):
+		evs = append(evs, in.startIfRunning(holder)...)
+	default:
+		// No resolution can wait on an instance of a stopped scope, so the
+		// build is reported now, before the undo's stop.
+		holder.emit(evs...)
+		evs = nil
+		in.undo(holder)
 	}
-	if !in.publish(holder) {
-		return
-	}
-	in.startIfRunning(holder)
 }
 
 // construct runs the constructor, turning a panic or an abort from a nested
-// resolution into an error, and reports the attempt to observers either way.
+// resolution into an error.
 func (s *Scope) construct(in *instance, holder *state) (err error) {
 	b := in.b
-	t0 := time.Now()
 	defer func() {
 		if rec := recover(); rec != nil {
+			cause := panicError(rec)
 			if a, ok := rec.(abort); ok {
-				err = fmt.Errorf("di: building %s (provided at %s): %w", b.key, b.where(), a.err)
-			} else {
-				err = fmt.Errorf("di: building %s (provided at %s): panic: %v", b.key, b.where(), rec)
+				cause = a.err
 			}
+			err = fmt.Errorf("di: building %s (provided at %s): %w", b.key, b.where(), cause)
 		}
-		holder.report(EventBuild, b, t0, err)
 	}()
 	in.value = b.build(&Scope{st: holder, r: s.r, module: b.module})
 	return nil
 }
 
-// publish adds the instance to its owner's stop list. If the scope stopped
-// while the constructor ran, Stop's snapshot did not include the instance,
-// so it is undone here and reported as ErrStopped.
+// publish adds the instance to its owner's stop list, and reports false if
+// the scope stopped while the constructor ran, for undo to take it back.
 func (in *instance) publish(owner *state) bool {
 	owner.mu.Lock()
 	stopped := owner.isStopped()
@@ -614,23 +628,31 @@ func (in *instance) publish(owner *state) bool {
 		owner.started = append(owner.started, in)
 	}
 	owner.mu.Unlock()
-	if !stopped && !owner.announce() {
-		return true
-	}
-	err := errors.Join(fmt.Errorf("di: %s: %w", in.b.key, ErrStopped), in.stopIfNeeded(owner.stopContext(), owner))
+	return !stopped && !owner.announce()
+}
+
+// undo tears down a build that publish found its scope stopped for, and
+// reports it as ErrStopped. When only announce saw the stop, the instance is
+// on the stop list too and teardown may reach it as well; the phase machine
+// lets one of the two run OnStop. The deadline is dropped, as for every
+// release deferred past Stop, since Stop may have returned.
+func (in *instance) undo(owner *state) {
+	ctx := context.WithoutCancel(owner.stopContext())
+	err := errors.Join(fmt.Errorf("di: %s: %w", in.b.key, ErrStopped), in.stopIfNeeded(ctx, owner))
 	owner.mu.Lock()
 	in.err = err
 	in.refresh()
 	owner.mu.Unlock()
-	return false
 }
 
-// startIfRunning runs the start step when the scope is already running.
-// publish precedes the read of running, and Start sets running before it
-// drains, so either this starts the instance or Start's drain finds it.
-func (in *instance) startIfRunning(owner *state) {
-	if sctx, running := owner.runContext(); running && in.claim(owner) && in.gateStart(owner) {
-		_ = in.startClaimed(sctx, owner)
+// startIfRunning runs the start step when the scope is already running, and
+// returns its event. publish precedes the read of running, and Start sets
+// running before its claimNext loop, so either this starts the instance or
+// that loop finds it.
+func (in *instance) startIfRunning(owner *state) []Event {
+	var evs []Event
+	if sctx, running := owner.runContext(); running && in.claimStart(owner) && in.gateStart(owner) {
+		evs, _ = in.startClaimed(sctx, owner)
 	}
 	stopped := owner.isStopped()
 	owner.mu.Lock()
@@ -640,6 +662,7 @@ func (in *instance) startIfRunning(owner *state) {
 		in.refresh()
 	}
 	owner.mu.Unlock()
+	return evs
 }
 
 // Get resolves T. Inside a constructor, failure unwinds to the enclosing
@@ -656,6 +679,10 @@ func (s *Scope) Get[T any]() T { return as[T](s.get(key{t: reflect.TypeFor[T]()}
 // names the services that were built without it, which is where a dependency
 // wired too late shows up. A miss outside a constructor records nothing,
 // since no value was built on the answer.
+//
+// A T that is provided but fails to build fails Maybe as it fails Get. Through
+// a stopped scope, a T nothing provides is still reported absent, and a
+// provided one fails with ErrStopped.
 func (s *Scope) Maybe[T any]() (T, bool) {
 	v, ok := s.maybe(key{t: reflect.TypeFor[T]()})
 	return as[T](v), ok
@@ -673,8 +700,10 @@ func (s *Scope) maybe(k key) (any, bool) {
 	return s.get(k), true
 }
 
-// All resolves the multi-binding group for T across the scope chain. Members
-// have the same lifetimes and lifecycle as any other binding.
+// All resolves the multi-binding group for T across the scope chain: the
+// outermost scope's members first, each scope's in registration order.
+// Members have the same lifetimes and lifecycle as any other binding. A
+// member that fails to build fails All as Get fails.
 func (s *Scope) All[T any]() []T {
 	var out []T // nil for a group with no members, as this has always returned
 	for _, v := range s.all(key{t: reflect.TypeFor[T]()}) {
@@ -691,12 +720,9 @@ func (s *Scope) all(k key) []any {
 	}
 	var out []any
 	var members []*binding
-	for st := s.st; st != nil; st = st.parent {
-		st.freeze()
-		for _, b := range st.reg.Load().groups[k] { // immutable: freeze appends to a copy
-			out = append(out, s.resolve(b, st))
-			members = append(members, b)
-		}
+	for _, m := range s.groupMembers(k) {
+		out = append(out, s.resolve(m.b, m.owner))
+		members = append(members, m.b)
 	}
 	if s.r.b != nil {
 		// Inside a build, so the value keeps these members however the group

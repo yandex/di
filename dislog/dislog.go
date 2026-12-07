@@ -13,8 +13,6 @@ package dislog
 import (
 	"context"
 	"log/slog"
-	"path"
-	"strings"
 
 	"golang.yandex/di"
 )
@@ -26,9 +24,8 @@ import (
 //
 // A service is named the way it is written in Go, "service=*mail.Mailer",
 // with the import path alongside as "pkg=github.com/acme/app/internal/mail".
-// The two come from [di.Event.Service] and [di.Event.Package], so nothing is
-// parsed; a key whose type is unnamed reports no package and keeps its whole
-// name.
+// The two are [di.Event.Name] and [di.Event.Package], so nothing is parsed; a
+// key whose type is unnamed reports no package.
 //
 // An event carrying an error is logged at [slog.LevelError] with an "err"
 // attribute and the registration site; anything else at [slog.LevelInfo], or
@@ -48,7 +45,7 @@ func New(l *slog.Logger, opts ...Option) func(di.Event) {
 		}
 		attrs := make([]slog.Attr, 0, 7)
 		if ev.Service != "" { // a shutdown names no service
-			attrs = append(attrs, slog.String("service", short(ev.Service, ev.Package)))
+			attrs = append(attrs, slog.String("service", ev.Name))
 			if ev.Package != "" {
 				attrs = append(attrs, slog.String("pkg", ev.Package))
 			}
@@ -68,27 +65,6 @@ func New(l *slog.Logger, opts ...Option) func(di.Event) {
 		}
 		l.LogAttrs(context.Background(), level, string(ev.Kind), attrs...)
 	}
-}
-
-// short is the service name with its import path taken off:
-// "*github.com/acme/app.DB" and "github.com/acme/app" become "*app.DB".
-//
-// The event carries both, so nothing is guessed: there is no stdlib splitter
-// for a qualified type name and no correct heuristic, since a dot or a slash
-// can belong to a type argument. An empty pkg is a type with no path to take
-// off, or a shutdown, and its name is returned as it came. A generic
-// instantiation keeps its type arguments, because only the prefix is trimmed.
-func short(service, pkg string) string {
-	if pkg == "" {
-		return service
-	}
-	rest := strings.TrimLeft(service, "*")
-	stars := len(service) - len(rest)
-	name, ok := strings.CutPrefix(rest, pkg+".")
-	if !ok {
-		return service // not the shape the pair promises; report it whole
-	}
-	return service[:stars] + path.Base(pkg) + "." + name
 }
 
 // Option configures the observer New returns.
