@@ -7,6 +7,19 @@ below says plainly whether an upgrade can break a caller.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-07
+
+Variadic constructors, and the findings of a review of the whole library
+ahead of 1.0. `go doc -all` against 0.20.0 adds `Binding.Owner` and
+`Event.Name` and deprecates `Binding.Scope`; `dihttp`, `dislog` and
+`digrpc` change only in their documentation. **An upgrade can break a
+caller** that relies on a behaviour listed under Changed: a group's order,
+an `Override` of a chain a wrapper composes over, a zero `StopTimeout` or
+`StartTimeout`, the request a `dihttp` constructor sees or the context a
+`digrpc` one does, or how many cycle errors `Validate` returns. An `Event`
+written as an unkeyed literal no longer compiles. `digrpc/v0.6.0` requires
+this release.
+
 ### Added
 
 - `Wire` and `Wrap` accept a variadic constructor (#81). Its `...T` is a
@@ -78,7 +91,7 @@ below says plainly whether an upgrade can break a caller.
 
 - `Binding.Scope`: use `Binding.Owner`. One letter away from `Scoped`,
   `.Scope()` compiled where `.Scoped()` was meant and left a service shared
-  across requests.
+  across requests. 1.0 removes it.
 
 ### Fixed
 
@@ -1425,7 +1438,8 @@ rollback and deterministic stop order, `Run` hooks for workers, health
 checks, `Run` and `Shutdown` for graceful termination, and observability
 events.
 
-[Unreleased]: https://github.com/yandex/di/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/yandex/di/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/yandex/di/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/yandex/di/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/yandex/di/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/yandex/di/compare/v0.18.0...v0.19.0
