@@ -38,7 +38,7 @@ import (
 //
 //	digrpc.Serve(app.Wire[AdminServer](NewAdminServer), listenAdmin)
 func Serve[S ~*grpc.Server](b di.Binding[S], listen func(context.Context) (net.Listener, error)) di.Binding[S] {
-	s := b.Scope()
+	s := b.Owner()
 	// An Eager binding is never Scoped, so it builds one server and this is
 	// its listener, handed from OnStart to the worker the start step launches.
 	var ln net.Listener
