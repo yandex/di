@@ -109,7 +109,7 @@ func (st *state) freeze() {
 	}
 
 	cur := st.reg.Load()
-	var replaced []*binding // chains an Override replaces, whose marks go on commit
+	var replaced []*binding // chains an Override replaces, retired on commit
 	var claimed []*binding  // held off resolution until the batch commits or fails
 	defer func() {
 		for _, b := range claimed {
@@ -129,46 +129,9 @@ func (st *state) freeze() {
 		if b.group {
 			groups[b.key] = append(slices.Clone(groups[b.key]), b)
 		} else {
-			prev, ok := index[b.key]
-			act := "overridden"
-			if b.inner != nil {
-				act = "wrapped"
-			}
-			switch {
-			case ok && !b.override && b.inner == nil:
-				// A later registration winning silently would let one module
-				// reroute another's wiring.
-				panic(fmt.Sprintf("di: %s is provided at %s and again at %s: a second registration of a key must be marked Override() to replace the first",
-					b.key, prev.where(), b.where()))
-			case !ok && b.override:
-				// Nearly always a fake for a service that was renamed. A child
-				// shadows its parent without Override.
-				panic(fmt.Sprintf("di: %s (provided at %s) is marked Override() but nothing in scope %s provides it; a child scope shadows its parent without Override",
-					b.key, b.where(), st.name))
-			}
-			if ok {
-				var why string
-				switch {
-				case prev.claim():
-					claimed = append(claimed, prev)
-					why = prev.against(b)
-				case prev.used.Load():
-					why = "it has already been resolved"
-				default:
-					why = "it is being resolved"
-				}
-				if why != "" {
-					panic(fmt.Sprintf("di: %s (provided at %s) cannot be %s at %s: %s",
-						b.key, prev.where(), act, b.where(), why))
-				}
-			}
-			if _, ok := st.served[b.key]; ok {
-				// Shadowing a key this scope handed down from an outer scope
-				// would give it two live values here.
-				panic(fmt.Sprintf("di: %s cannot be registered at %s: this scope has already resolved it from an outer scope",
-					b.key, b.where()))
-			}
-			if ok && b.inner == nil {
+			prev := index[b.key]
+			st.admit(b, prev, &claimed)
+			if prev != nil && b.inner == nil {
 				replaced = append(replaced, prev)
 			}
 			index[b.key] = b
@@ -178,11 +141,62 @@ func (st *state) freeze() {
 	eager := deriveEager(all, index)
 
 	st.reg.Store(&registry{index: index, groups: groups, all: all, eager: eager})
-	// The batch stands, so the chains its Overrides replaced never serve from
-	// this scope. Every link registered here is retired, down to the first
-	// that wraps an ancestor's registration, whose chain is intact; a retired
-	// link releases what it wraps only once nothing live wraps it. Not before
-	// the commit: a rejected batch keeps every mark it made.
+	// Not before the commit: a rejected batch keeps every mark it made.
+	st.retireReplaced(replaced)
+	st.pending = nil
+	st.hasPending.Store(false)
+}
+
+// admit panics if b cannot take its key in this scope from prev, what serves
+// the key so far in the batch, or nil. A claim on prev goes into claimed
+// before anything is rejected, so freeze releases it whatever happens.
+func (st *state) admit(b, prev *binding, claimed *[]*binding) {
+	switch {
+	case prev != nil && !b.override && b.inner == nil:
+		// A later registration winning silently would let one module reroute
+		// another's wiring.
+		panic(fmt.Sprintf("di: %s is provided at %s and again at %s: a second registration of a key must be marked Override() to replace the first",
+			b.key, prev.where(), b.where()))
+	case prev == nil && b.override:
+		// Nearly always a fake for a service that was renamed. A child shadows
+		// its parent without Override.
+		panic(fmt.Sprintf("di: %s (provided at %s) is marked Override() but nothing in scope %s provides it; a child scope shadows its parent without Override",
+			b.key, b.where(), st.name))
+	}
+	if prev != nil {
+		act := "overridden"
+		if b.inner != nil {
+			act = "wrapped"
+		}
+		var why string
+		switch {
+		case prev.claim():
+			*claimed = append(*claimed, prev)
+			why = prev.against(b)
+		case prev.used.Load():
+			why = "it has already been resolved"
+		default:
+			why = "it is being resolved"
+		}
+		if why != "" {
+			panic(fmt.Sprintf("di: %s (provided at %s) cannot be %s at %s: %s",
+				b.key, prev.where(), act, b.where(), why))
+		}
+	}
+	if _, ok := st.served[b.key]; ok {
+		// Shadowing a key this scope handed down from an outer scope would
+		// give it two live values here.
+		panic(fmt.Sprintf("di: %s cannot be registered at %s: this scope has already resolved it from an outer scope",
+			b.key, b.where()))
+	}
+}
+
+// retireReplaced retires the chains a committed batch's Overrides replaced,
+// which never serve from this scope again. Every link registered here is
+// retired, down to the first that wraps an ancestor's registration, whose
+// chain is intact; a retired link releases what it wraps only once nothing
+// live wraps it.
+func (st *state) retireReplaced(replaced []*binding) {
 	for _, prev := range replaced {
 		for r := prev; r.inner != nil; r = r.inner {
 			r.retire() // only a wrapper's flag is ever read, so a plain registration is not marked
@@ -192,8 +206,6 @@ func (st *state) freeze() {
 		}
 		prev.release()
 	}
-	st.pending = nil
-	st.hasPending.Store(false)
 }
 
 // deriveEager returns the ordered set of bindings Start builds, and is the

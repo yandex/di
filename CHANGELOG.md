@@ -7,6 +7,24 @@ below says plainly whether an upgrade can break a caller.
 
 ## [Unreleased]
 
+### Fixed
+
+- `Explain` drew an unbuilt `Scoped` service once per binding, so the same
+  service reached under a second holder read "see above", hiding a
+  dependency missing there that `Validate` reported. A declared node is now
+  a binding in the scope it would be built in, a repeat in the same scope
+  still collapses, and the "see above" line of a `Scoped` service names its
+  scope, `*Users in request: see above`.
+- `Modules` named a key's package by the last element of its import path,
+  so `math/rand/v2`'s `Rand` read `*v2.Rand`. It is now `*rand.Rand`, as
+  code names it; two keys that would read the same, `math/rand`'s and
+  `math/rand/v2`'s, keep their import paths. Errors and `Explain` keep the
+  full path.
+- In `digrpc/v0.5.1`: `Register` handed a nil `*Users`, or one inside the
+  service interface, to the generated handler, which dereferenced it. A
+  typed nil is now the `codes.Internal` its documentation promises for a
+  nil service.
+
 ## [0.20.0] - 2026-10-10
 
 `dihttp.Serve` and `digrpc.Serve` take a second server. `go doc -all`

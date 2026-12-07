@@ -111,21 +111,14 @@ func (s *Scope) Run(ctx context.Context, opts ...RunOption) error {
 		return joinCause(err, s.publishedCause())
 	}
 
-	var cause error
-	sd := s.st.shutdownState()
 	select {
 	case <-sigCtx.Done():
-	case <-sd.ch:
-		cause = sd.err
+	case <-s.st.shutdownState().ch:
 	}
 
 	stopErr := stop()
-	if cause == nil {
-		// A worker that died during the stop published its failure after the
-		// select above had woken for a signal.
-		cause = s.publishedCause()
-	}
-	return joinCause(stopErr, cause)
+	// Read after the stop: a worker that died during it publishes then.
+	return joinCause(stopErr, s.publishedCause())
 }
 
 // publishedCause reports the failure Shutdown recorded, without waiting for
