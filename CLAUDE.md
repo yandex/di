@@ -318,8 +318,10 @@ so does a failed one. Only `Explain` and `Graph` read `deps`.
 
 **`Wire` declares what `Provide` reveals.** `Wire[T](ctor any)` reflects over the
 signature once at registration and stores the parameters as `wants`; the build
-calls `s.get` for each, then `reflect.Call`, so everything below `register`
-is shared with `Provide`. A `want` carries the dependency key, the parameter's
+calls `s.get` for each, then the constructor through the `Call` or `CallSlice`
+that `function` chose for it, so everything below `register` is shared with
+`Provide`. A variadic `...T` is a `[]T` want like any other; `want.variadic`
+exists only for the hint a missing one adds to its error. A `want` carries the dependency key, the parameter's
 own type and a `wantKind`, because two parameters are not plain dependencies:
 `Needs(di.Optional[T]())` fills a `T` through `s.maybe`, and
 `Needs(di.AllOf[T]())` fills a `[]T` through `s.all` (the nil slice when the
@@ -540,7 +542,8 @@ through `built`, the dependency shape, and the failing constructor, whose ask
 must reach no report at all. On the *wire* path, where there is no scope to ask
 from, the same bit declares the two reads instead: shape 0 registers
 `wireNeeds`, a constructor taking the next key's optional and group, with the
-matching `Needs`. Three `FuzzMachine` seeds carry what no random sequence in the
+matching `Needs`; for keys 0 and 2 the group is a variadic, so a generated
+sequence reaches `CallSlice`. Three `FuzzMachine` seeds carry what no random sequence in the
 corpus reached — `optional-miss-then-registered` and
 `group-member-read-too-late`, one per source of Explain's "missed by" line, and
 `needs-a-group-with-members`, since a declared group parameter with anything in

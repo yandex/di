@@ -390,8 +390,8 @@ never left half done.
   parameter types, so `Validate` can walk the graph before anything is built
   and `Explain` can draw a service that does not exist yet. Two parameters
   cannot be read off a type alone — a group and one that may go unprovided —
-  so `Needs` says which they are, matching `di.AllOf[T]()` to a `[]T` and
-  `di.Optional[T]()` to a `T`. They fill exactly as `All` and `Maybe` do; what
+  so `Needs` says which they are, matching `di.AllOf[T]()` to a `[]T` (a
+  variadic `...T` is one) and `di.Optional[T]()` to a `T`. They fill exactly as `All` and `Maybe` do; what
   the marker buys is that the parameter stays in the declared graph, where a
   closure calling `All` or `Maybe` takes the whole constructor out of it.
 - **Events, as things happen.** Observers see a `build`, `start`, `drain` and

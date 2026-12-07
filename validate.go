@@ -170,7 +170,7 @@ func (v *validator) walk(b *binding, holder *state, md mode, path []step) {
 			// A stub is honoured on the Scoped path only: a singleton builds
 			// in its own scope, where the resolving scope's values are not.
 		case dep == nil:
-			v.missing(k, b, holder, md, path)
+			v.missing(k, e.hint, b, holder, md, path)
 		case onPath >= 0:
 			v.cycle(path[onPath:], k)
 		case dep.wants == nil:
@@ -184,18 +184,20 @@ func (v *validator) walk(b *binding, holder *state, md mode, path []step) {
 	v.done[node] = true
 }
 
-func (v *validator) missing(k key, b *binding, holder *state, md mode, path []step) {
+// missing reports k, which b declares and nothing provides, as md says to;
+// hint ends an error's message.
+func (v *validator) missing(k key, hint string, b *binding, holder *state, md mode, path []step) {
 	switch {
 	case md == cyclesOnly:
 	case md == lenient && len(v.stubs) > 0:
-		v.err(fmt.Errorf("di: %s: %w by this scope or the stubs (needed by %s; scoped, provided at %s)", k, ErrNotProvided, keysOf(path), b.site))
+		v.err(fmt.Errorf("di: %s: %w by this scope or the stubs (needed by %s; scoped, provided at %s)%s", k, ErrNotProvided, keysOf(path), b.site, hint))
 	case md == lenient:
 		v.owed(fmt.Sprintf("%s: needed by %s (scoped, provided at %s)", k, b.key, b.site))
 	case len(path) > 1:
-		v.err(fmt.Errorf("di: %s: %w in scope %s (needed by %s; %s is Scoped, so the singleton %s would build it there)",
-			k, ErrNotProvided, holder.name, keysOf(path), b.key, path[0].b.key))
+		v.err(fmt.Errorf("di: %s: %w in scope %s (needed by %s; %s is Scoped, so the singleton %s would build it there)%s",
+			k, ErrNotProvided, holder.name, keysOf(path), b.key, path[0].b.key, hint))
 	default:
-		v.err(fmt.Errorf("di: %s: %w (needed by %s, provided at %s)", k, ErrNotProvided, keysOf(path), b.where()))
+		v.err(fmt.Errorf("di: %s: %w (needed by %s, provided at %s)%s", k, ErrNotProvided, keysOf(path), b.where(), hint))
 	}
 }
 
@@ -229,12 +231,14 @@ func (v *validator) owed(line string) {
 
 // edge is one declared dependency: the key, and the binding it resolves to
 // from the holder with the scope that registered it, or nil. optional marks a
-// parameter Needs made optional, whose nil binding is not a failure.
+// parameter Needs made optional, whose nil binding is not a failure; hint is
+// what an error that it is missing adds.
 type edge struct {
 	k        key
 	b        *binding
 	owner    *state
 	optional bool
+	hint     string
 }
 
 // declared lists what b declares, in build order: the registration a wrapper
@@ -255,7 +259,7 @@ func declared(b *binding, holder *state) []edge {
 			continue
 		}
 		dep, owner := holder.lookup(w.k)
-		out = append(out, edge{k: w.k, b: dep, owner: owner, optional: w.kind == wantOptional})
+		out = append(out, edge{k: w.k, b: dep, owner: owner, optional: w.kind == wantOptional, hint: w.hint()})
 	}
 	return out
 }

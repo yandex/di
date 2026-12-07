@@ -32,7 +32,7 @@ the scope is first resolved.
 | `.Scoped()` | One instance per resolving scope, built and stopped there. |
 | `.Group()` | A member of the group for `T`, read back with `s.All[T]()`. |
 | `.Eager()` | Build during `Start`, in registration order. |
-| `.Needs(...)` | How to fill a `Wire` parameter that is not a plain dependency: `di.AllOf[T]()` for a `[]T` holding the group, `di.Optional[T]()` for one that may go unprovided. |
+| `.Needs(...)` | How to fill a `Wire` parameter that is not a plain dependency: `di.AllOf[T]()` for a `[]T` or `...T` holding the group, `di.Optional[T]()` for one that may go unprovided. |
 | `.Override()` | Replace an earlier registration of `T` in this scope; a second one without it is rejected. |
 | `.OnStart(f)`, `.OnStop(f)` | Lifecycle hooks, `f` is `func(context.Context, T) error`. |
 | `.OnDrain(f)` | Runs before anything is stopped, while the scope still resolves. |
@@ -61,7 +61,8 @@ takes a plain constructor, `func(A, B) T` or `func(A, B) (T, error)`; its
 parameters are its dependencies, so `Validate` can check them before
 anything runs, and a wrong shape is rejected at registration. A slice
 parameter is a key rather than a group unless `Needs(di.AllOf[T]())` says
-otherwise. A constructor that needs the scope itself stays a closure.
+otherwise, and so is a variadic `...T`, which is a `[]T` to the container. A
+constructor that needs the scope itself stays a closure.
 
 An interface is served by a constructor that returns the implementation:
 
@@ -668,6 +669,14 @@ parameter it is:
 ```go
 // func NewRouter(rs []Route) *Router
 app.Wire[*Router](NewRouter).Needs(di.AllOf[Route]())
+```
+
+A variadic parameter takes it the same way, so a constructor with functional
+options is registered as it is:
+
+```go
+// func NewClient(cfg Config, opts ...Option) *Client
+app.Wire[*Client](NewClient).Needs(di.AllOf[Option]())
 ```
 
 That is `All[Route]()` called where the constructor runs, so a `Scoped`

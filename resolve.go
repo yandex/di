@@ -237,12 +237,18 @@ func (s *Scope) get(k key) any {
 			b, owner = s.st.claim(k)
 		}
 		if b == nil {
-			panic(abort{fmt.Errorf("di: %s: %w%s", k, ErrNotProvided, s.r.path())})
+			panic(s.notProvided(k, ""))
 		}
 		if v, ok := s.resolveBy(b, owner, true); ok {
 			return v
 		}
 	}
+}
+
+// notProvided is the abort for k, which nothing serves from this scope, with
+// hint appended to the message.
+func (s *Scope) notProvided(k key, hint string) abort {
+	return abort{fmt.Errorf("di: %s: %w%s%s", k, ErrNotProvided, s.r.path(), hint)}
 }
 
 // refuseIfStopped aborts a resolution of k from a stopped scope.

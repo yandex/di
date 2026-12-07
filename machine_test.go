@@ -819,7 +819,7 @@ func wireMalformed[T any](s *di.Scope, key uint8, plain func() T) di.Binding[T] 
 	case 0:
 		return s.Wire[T](42)
 	case 1:
-		return s.Wire[T](func(...int) T { return plain() })
+		return s.Wire[T](func() (T, error, bool) { return plain(), nil, false })
 	case 2:
 		return s.Wire[T](func() {})
 	default:
@@ -856,7 +856,8 @@ func askOptional(sc *di.Scope, key uint8) {
 func (m *machine) register(s *di.Scope, o op) {
 	// wireNeeds, for op.asks on the wire path, takes the optional and the
 	// group for the next key: one key and two types, which is how Needs
-	// matches them.
+	// matches them. Keys 0 and 2 take the group as a variadic, so a generated
+	// sequence calls a constructor through CallSlice as well as Call.
 	switch o.key {
 	case 0:
 		regShape(m, s, o, keyCtors[*mk1]{
@@ -864,7 +865,7 @@ func (m *machine) register(s *di.Scope, o op) {
 			dep:        func(sc *di.Scope) *mk1 { return &mk1{dep: sc.Get[*mk2]()} },
 			wire:       func(d *mk2) *mk1 { return &mk1{dep: d} },
 			wireScoped: func(sn scopeName, d *mk2) *mk1 { return reported(m, o, sn, &mk1{dep: d}) },
-			wireNeeds:  func(opt *mk2, group []*mk2) *mk1 { return reportedHere(m, o, &mk1{dep: opt}) },
+			wireNeeds:  func(opt *mk2, group ...*mk2) *mk1 { return reportedHere(m, o, &mk1{dep: opt}) },
 			needs:      []di.Need{di.Optional[*mk2](), di.AllOf[*mk2]()},
 		})
 	case 1:
@@ -882,7 +883,7 @@ func (m *machine) register(s *di.Scope, o op) {
 			dep:        func(sc *di.Scope) *mk3 { return &mk3{dep: sc.Get[*mk1]()} },
 			wire:       func(d *mk1) *mk3 { return &mk3{dep: d} },
 			wireScoped: func(sn scopeName, d *mk1) *mk3 { return reported(m, o, sn, &mk3{dep: d}) },
-			wireNeeds:  func(opt *mk1, group []*mk1) *mk3 { return reportedHere(m, o, &mk3{dep: opt}) },
+			wireNeeds:  func(opt *mk1, group ...*mk1) *mk3 { return reportedHere(m, o, &mk3{dep: opt}) },
 			needs:      []di.Need{di.Optional[*mk1](), di.AllOf[*mk1]()},
 		})
 	default:
