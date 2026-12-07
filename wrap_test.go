@@ -174,7 +174,8 @@ func TestWrapRejectsBadShapes(t *testing.T) {
 	s.Wire[wStore](newWPG)
 	cases := map[string]func(){
 		"not a function":    func() { s.Wrap[wStore](42) },
-		"variadic":          func() { s.Wrap[wStore](func(wStore, ...int) wStore { return nil }) },
+		"nil function":      func() { s.Wrap[wStore]((func(wStore) wStore)(nil)) },
+		"only variadic":     func() { s.Wrap[wStore](func(...wStore) wStore { return nil }) },
 		"no parameters":     func() { s.Wrap[wStore](func() wStore { return nil }) },
 		"wrong first param": func() { s.Wrap[wStore](func(*wCache) wStore { return nil }) },
 		"wrong result":      func() { s.Wrap[wStore](func(wStore) *wCache { return nil }) },
@@ -555,5 +556,27 @@ func TestOverriddenChainStillPinnedByADescendant(t *testing.T) {
 	}
 	if got := root.Get[wStore]().Kind(); got != "pg" {
 		t.Fatalf("root got %s once the last wrapper over the chain stopped", got)
+	}
+}
+
+// A wrapper's own parameters may end in a variadic, filled like a Wire
+// constructor's: here a chain of middlewares from a group. (#81)
+
+type wMiddleware func(wStore) wStore
+
+func TestWrapVariadic(t *testing.T) {
+	s := di.New()
+	s.Wire[wStore](newWPG)
+	s.Value(wMiddleware(newWTracing)).Group()
+	s.Value(wMiddleware(func(next wStore) wStore { return &wCaching{next: next} })).Group()
+	s.Wrap[wStore](func(next wStore, mws ...wMiddleware) wStore {
+		for _, mw := range mws {
+			next = mw(next)
+		}
+		return next
+	}).Needs(di.AllOf[wMiddleware]())
+
+	if got := s.Get[wStore]().Kind(); got != "caching(tracing(pg))" {
+		t.Fatalf("got %s", got)
 	}
 }

@@ -163,23 +163,24 @@ func callsite(skip int) string {
 //
 //	s.Wire[*Server](NewServer) // func NewServer(cfg Config, repo *Repo) *Server
 //
-// ctor must be a non-variadic function returning T, or T and an error, and is
-// read with reflection once, here. Each parameter is resolved as a Provide
-// closure would resolve it, so lifetimes, cycles, hooks and error paths are
-// the same; what Wire adds is that the dependencies are known at
-// registration. A non-nil error from ctor aborts the build as s.Must does.
+// ctor must be a function returning T, or T and an error, and is read with
+// reflection once, here. Each parameter is resolved as a Provide closure would
+// resolve it, so lifetimes, cycles, hooks and error paths are the same; what
+// Wire adds is that the dependencies are known at registration. A variadic
+// ...T is a []T parameter like any other, which Needs fills with the group
+// for T. A non-nil error from ctor aborts the build as s.Must does.
 //
 // T is spelled out because it cannot be inferred from an untyped argument. A
 // result merely assignable to T is accepted, so a concrete constructor may
 // serve an interface key: s.Wire[Repository](NewPGRepo).
 func (s *Scope) Wire[T any](ctor any) Binding[T] {
 	served := reflect.TypeFor[T]()
-	fv, ft, fails := function("Wire["+typeName(served)+"]", "constructor", ctor, served)
+	invoke, ft, fails := function("Wire["+typeName(served)+"]", "constructor", ctor, served)
 	wants := params(ft, 0)
 	b := s.register(key{t: served}, func(s *Scope) any {
 		args := make([]reflect.Value, len(wants))
 		s.arguments(wants, args)
-		return call(fv, args, fails, served)
+		return call(invoke, args, fails, served)
 	}, func(b *binding) { b.wants = wants })
 	return Binding[T]{s, b}
 }
@@ -204,7 +205,7 @@ func (s *Scope) Wire[T any](ctor any) Binding[T] {
 func (s *Scope) Wrap[T any](fn any) Binding[T] {
 	served := reflect.TypeFor[T]()
 	name := "Wrap[" + typeName(served) + "]"
-	fv, ft, fails := function(name, "wrapper", fn, served)
+	invoke, ft, fails := function(name, "wrapper", fn, served)
 	if ft.NumIn() == 0 || !served.AssignableTo(ft.In(0)) {
 		panic(fmt.Sprintf("di: %s: wrapper %s must take the %s it wraps as its first parameter", name, ft, typeName(served)))
 	}
@@ -232,7 +233,7 @@ func (s *Scope) Wrap[T any](fn any) Binding[T] {
 		// and catches a wrapper that reaches back into itself.
 		args[0] = argument(s.resolve(inner, at), ft.In(0))
 		s.arguments(wants, args[1:])
-		return call(fv, args, fails, served)
+		return call(invoke, args, fails, served)
 	}, func(b *binding) {
 		b.inner, b.innerAt, b.wants = inner, at, wants // freeze gives it the inner's lifetime; register marks inner
 	})
@@ -484,19 +485,18 @@ func (g *guard) wrapper() *binding {
 
 var errorType = reflect.TypeFor[error]()
 
-// function checks that fn is a non-variadic function returning served, or
-// served and an error, and returns it with its type and whether it declares
-// the error. name and role label the message: "di: Wire[*app.Server]: constructor
-// must be a function".
-func function(name, role string, fn any, served reflect.Type) (fv reflect.Value, ft reflect.Type, fails bool) {
-	fv = reflect.ValueOf(fn)
-	if !fv.IsValid() || fv.Kind() != reflect.Func {
+// function checks that fn is a function returning served, or served and an
+// error, and returns how to call it, its type and whether it declares the
+// error. A variadic fn is called with its last argument as the slice it is.
+// name and role label the message: "di: Wire[*app.Server]: constructor must
+// be a function".
+func function(name, role string, fn any, served reflect.Type) (invoke func([]reflect.Value) []reflect.Value, ft reflect.Type, fails bool) {
+	fv := reflect.ValueOf(fn)
+	if !fv.IsValid() || fv.Kind() != reflect.Func || fv.IsNil() {
 		panic(fmt.Sprintf("di: %s: %s must be a function, got %T", name, role, fn))
 	}
 	ft = fv.Type()
 	switch {
-	case ft.IsVariadic():
-		panic(fmt.Sprintf("di: %s: %s %s is variadic", name, role, ft))
 	case ft.NumOut() == 0 || ft.NumOut() > 2:
 		panic(fmt.Sprintf("di: %s: %s %s must return T or (T, error)", name, role, ft))
 	case !ft.Out(0).AssignableTo(served):
@@ -504,16 +504,38 @@ func function(name, role string, fn any, served reflect.Type) (fv reflect.Value,
 	case ft.NumOut() == 2 && ft.Out(1) != errorType:
 		panic(fmt.Sprintf("di: %s: %s %s must return T or (T, error)", name, role, ft))
 	}
-	return fv, ft, ft.NumOut() == 2
+	invoke = fv.Call
+	if ft.IsVariadic() {
+		invoke = fv.CallSlice
+	}
+	return invoke, ft, ft.NumOut() == 2
 }
 
 // want is one parameter of a Wire constructor: the key it resolves, the
 // parameter's own type, and how the parameter is filled. Binding.Needs is the
 // only thing that changes a kind.
 type want struct {
-	k     key          // the dependency; for a group, the member type
-	param reflect.Type // the parameter's type, which for a group is a slice of k.t
-	kind  wantKind
+	k        key          // the dependency; for a group, the member type
+	param    reflect.Type // the parameter's type, which for a group is a slice of k.t
+	kind     wantKind
+	variadic bool // the constructor's ...T, which is a []T like any other
+}
+
+// bareVariadic reports whether w is a variadic ...T that Needs left a plain
+// dependency on []T, which may not be what its author meant.
+func (w want) bareVariadic() bool { return w.variadic && w.kind == wantValue }
+
+// hint is what an error that w is not provided adds.
+func (w want) hint() string {
+	if !w.bareVariadic() {
+		return ""
+	}
+	return variadicHint(w.param.Elem())
+}
+
+// variadicHint says how a ...elem parameter is filled.
+func variadicHint(elem reflect.Type) string {
+	return fmt.Sprintf("; the variadic ...%s is filled as a []%s, and Needs(di.AllOf[%s]()) fills it with the group", elem, elem, elem)
 }
 
 // wantKind says how a parameter is resolved: as Get, as Maybe, or as All.
@@ -532,6 +554,9 @@ func params(ft reflect.Type, from int) []want {
 	for i := range wants {
 		t := ft.In(i + from)
 		wants[i] = want{k: key{t: t}, param: t}
+	}
+	if ft.IsVariadic() && len(wants) > 0 {
+		wants[len(wants)-1].variadic = true
 	}
 	return wants
 }
@@ -556,6 +581,11 @@ func (s *Scope) arguments(wants []want, args []reflect.Value) {
 			}
 			args[i] = slice
 		default:
+			if w.bareVariadic() {
+				if b, _ := s.st.lookup(w.k); b == nil {
+					panic(s.notProvided(w.k, w.hint()))
+				}
+			}
 			args[i] = argument(s.get(w.k), w.param)
 		}
 	}
@@ -597,8 +627,8 @@ func argument(v any, t reflect.Type) reflect.Value {
 // registered type, not the result type: registration accepted any assignable
 // result, and a chan int stored for a <-chan int key would pass every check
 // until Get asserted it. An interface key needs no conversion.
-func call(fv reflect.Value, args []reflect.Value, fails bool, served reflect.Type) any {
-	out := fv.Call(args)
+func call(invoke func([]reflect.Value) []reflect.Value, args []reflect.Value, fails bool, served reflect.Type) any {
+	out := invoke(args)
 	if fails && !out[1].IsNil() {
 		panic(abort{out[1].Interface().(error)})
 	}
@@ -670,9 +700,9 @@ func Optional[T any]() Need {
 	return Need{k: key{t: reflect.TypeFor[T]()}, kind: wantOptional}
 }
 
-// AllOf is a Need for a []T parameter holding the group for T, as Scope.All
-// resolves it: every member across the scope chain, in build order, and
-// nothing at all when the group is empty.
+// AllOf is a Need for a []T parameter, or a variadic ...T, holding the group
+// for T, as Scope.All resolves it: every member across the scope chain, in
+// build order, and nothing at all when the group is empty.
 func AllOf[T any]() Need {
 	return Need{k: key{t: reflect.TypeFor[T]()}, kind: wantGroup}
 }
@@ -683,8 +713,11 @@ func AllOf[T any]() Need {
 //	// func NewRouter(rs []Route, t *Tracer) *Router
 //	s.Wire[*Router](NewRouter).Needs(di.AllOf[Route](), di.Optional[*Tracer]())
 //
+//	// func NewClient(cfg Config, opts ...Option) *Client
+//	s.Wire[*Client](NewClient).Needs(di.AllOf[Option]())
+//
 // Each Need is matched to the parameter it describes by type — Optional[T] to
-// a T, AllOf[T] to a []T — so the order of the parameters is the
+// a T, AllOf[T] to a []T or a ...T — so the order of the parameters is the
 // constructor's business and only the type has to agree. A Need matching no
 // parameter is rejected here, as is a second Need for one parameter, and so
 // is Needs on anything but a Wire or Wrap registration: a closure resolves
@@ -730,6 +763,9 @@ func (b *binding) need(n Need, at string) {
 		}
 	}
 	switch {
+	case i < 0 && n.kind == wantOptional && slices.ContainsFunc(b.wants, func(w want) bool { return w.variadic && w.param.Elem() == param }):
+		bad("(%s) matches no %s parameter of the constructor%s, or Needs(di.Optional[[]%s]()) with nothing when nothing provides one",
+			n, typeName(param), variadicHint(param), param)
 	case i < 0:
 		bad("(%s) matches no %s parameter of the constructor", n, typeName(param))
 	case matches > 1:
@@ -738,7 +774,7 @@ func (b *binding) need(n Need, at string) {
 	case b.wants[i].kind != wantValue:
 		bad("(%s) would change the %s parameter, already resolved as %s", n, typeName(param), b.wants[i].kind)
 	}
-	b.wants[i] = want{k: n.k, param: param, kind: n.kind}
+	b.wants[i].k, b.wants[i].kind = n.k, n.kind
 }
 
 // String names a kind the way the Need that set it was written.

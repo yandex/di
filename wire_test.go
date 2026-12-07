@@ -3,6 +3,7 @@ package di_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -137,7 +138,7 @@ func TestWireRejectsBadShapes(t *testing.T) {
 	cases := map[string]func(s *di.Scope){
 		"not a function":    func(s *di.Scope) { s.Wire[*wDB](42) },
 		"nil":               func(s *di.Scope) { s.Wire[*wDB](nil) },
-		"variadic":          func(s *di.Scope) { s.Wire[*wDB](func(...wCfg) *wDB { return nil }) },
+		"nil function":      func(s *di.Scope) { s.Wire[*wDB]((func(wCfg) *wDB)(nil)) },
 		"no result":         func(s *di.Scope) { s.Wire[*wDB](func(wCfg) {}) },
 		"three results":     func(s *di.Scope) { s.Wire[*wDB](func() (*wDB, error, bool) { return nil, nil, false }) },
 		"wrong result type": func(s *di.Scope) { s.Wire[*wDB](newWRepo) },
@@ -307,6 +308,9 @@ func TestNeedsRejections(t *testing.T) {
 			s.Wire[*wDB](func(a, b *wTracer) *wDB { return &wDB{} }).
 				Needs(di.Optional[*wTracer]())
 		}},
+		{"optional element of a variadic", "Needs(di.AllOf[di_test.wOpt]()) fills it with the group, or Needs(di.Optional[[]di_test.wOpt]())", func(s *di.Scope) {
+			s.Wire[*wClient](newWClient).Needs(di.Optional[wOpt]())
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mustPanic(t, tc.want, func() { tc.wire(di.New()) })
@@ -330,5 +334,134 @@ func TestNeedsOnAWrapper(t *testing.T) {
 	}
 	if len(r.routes) != 1 || r.tracer != nil {
 		t.Fatalf("the wrapper's needs were not filled: %#v", r)
+	}
+}
+
+// ---- variadic constructors (#81) -------------------------------------------
+
+// A variadic ...T is a []T parameter like any other: Needs fills it from the
+// group, an optional, or a plain []T value, and without Needs a missing []T
+// says how to fill it.
+
+type wOpt struct{ n int }
+type wClient struct {
+	cfg  wCfg
+	opts []wOpt
+}
+
+func newWClient(cfg wCfg, opts ...wOpt) *wClient { return &wClient{cfg, opts} }
+
+func TestWireVariadicFromAGroup(t *testing.T) {
+	s := di.New()
+	s.Value(wCfg{dsn: "pg"})
+	s.Value(wOpt{1}).Group()
+	s.Value(wOpt{2}).Group()
+	s.Wire[*wClient](newWClient).Needs(di.AllOf[wOpt]())
+
+	c := s.Get[*wClient]()
+	if c.cfg.dsn != "pg" || !slices.Equal(c.opts, []wOpt{{1}, {2}}) {
+		t.Fatalf("got %+v", c)
+	}
+}
+
+func TestWireVariadicFromAnEmptyGroup(t *testing.T) {
+	s := di.New()
+	s.Value(wCfg{})
+	s.Wire[*wClient](newWClient).Needs(di.AllOf[wOpt]())
+	if opts := s.Get[*wClient]().opts; opts != nil {
+		t.Fatalf("got %#v, want the nil slice All returns", opts)
+	}
+}
+
+func TestWireVariadicOptional(t *testing.T) {
+	s := di.New()
+	s.Value(wCfg{})
+	s.Wire[*wClient](newWClient).Needs(di.Optional[[]wOpt]())
+	if opts := s.Get[*wClient]().opts; opts != nil {
+		t.Fatalf("got %#v, want nothing", opts)
+	}
+
+	child := s.Child("child")
+	child.Value(wCfg{})
+	child.Value([]wOpt{{3}})
+	child.Wire[*wClient](newWClient).Needs(di.Optional[[]wOpt]())
+	if opts := child.Get[*wClient]().opts; !slices.Equal(opts, []wOpt{{3}}) {
+		t.Fatalf("got %#v, want the provided slice", opts)
+	}
+}
+
+func TestWireVariadicFromASliceValue(t *testing.T) {
+	s := di.New()
+	s.Value(wCfg{})
+	s.Value([]wOpt{{1}, {2}})
+	s.Wire[*wClient](newWClient)
+	if opts := s.Get[*wClient]().opts; !slices.Equal(opts, []wOpt{{1}, {2}}) {
+		t.Fatalf("got %#v", opts)
+	}
+}
+
+func TestWireVariadicReturningAnError(t *testing.T) {
+	boom := errors.New("boom")
+	s := di.New()
+	s.Value(wCfg{})
+	s.Value(wOpt{1}).Group()
+	s.Wire[*wClient](func(cfg wCfg, opts ...wOpt) (*wClient, error) {
+		if len(opts) == 1 {
+			return nil, boom
+		}
+		return &wClient{cfg, opts}, nil
+	}).Needs(di.AllOf[wOpt]())
+	if _, err := s.Resolve[*wClient](); !errors.Is(err, boom) {
+		t.Fatalf("got %v, want the constructor's error", err)
+	}
+}
+
+// Without Needs, a variadic parameter is a dependency on []T, and the error
+// that nothing provides one says how to fill it, at resolution and in
+// Validate alike.
+func TestWireVariadicNotProvidedSaysHow(t *testing.T) {
+	s := di.New()
+	s.Value(wCfg{})
+	s.Value(wOpt{1}).Group()
+	s.Wire[*wClient](newWClient)
+
+	hint := "the variadic ...di_test.wOpt is filled as a []di_test.wOpt, and Needs(di.AllOf[di_test.wOpt]()) fills it with the group"
+	_, err := s.Resolve[*wClient]()
+	if !errors.Is(err, di.ErrNotProvided) || !strings.Contains(err.Error(), "[]di_test.wOpt: not provided") || !strings.HasSuffix(err.Error(), hint) {
+		t.Fatalf("Resolve: got %v", err)
+	}
+	err = s.Validate().Err()
+	if !errors.Is(err, di.ErrNotProvided) || !strings.HasSuffix(err.Error(), hint) {
+		t.Fatalf("Validate: got %v", err)
+	}
+
+	// A Scoped one is owed to a descendant rather than missing, and says so.
+	scoped := di.New()
+	scoped.Value(wCfg{})
+	scoped.Wire[*wClient](newWClient).Scoped()
+	if owed := scoped.Validate().Owed; len(owed) != 1 || !strings.HasSuffix(owed[0], hint) {
+		t.Fatalf("Validate: owed %q", owed)
+	}
+}
+
+// The members are declared edges: Validate walks into them and Explain draws
+// them before anything is built.
+func TestWireVariadicGroupIsDeclared(t *testing.T) {
+	s := di.New()
+	s.Value(wCfg{})
+	s.Wire[wOpt](func(*wDB) wOpt { return wOpt{} }).Group() // *wDB is not provided
+	s.Wire[*wClient](newWClient).Needs(di.AllOf[wOpt]())
+
+	err := s.Validate().Err()
+	if !errors.Is(err, di.ErrNotProvided) || !strings.Contains(err.Error(), "*golang.yandex/di_test.wDB: not provided") {
+		t.Fatalf("Validate: got %v", err)
+	}
+	want := `*wClient: singleton in root, not built
+├╌╌ wCfg: value in root, not built
+└╌╌ wOpt: singleton group member in root, not built
+    └╌╌ *wDB: not provided
+`
+	if got := compact(s.Explain[*wClient]()); got != want {
+		t.Fatalf("Explain: got:\n%s\nwant:\n%s", got, want)
 	}
 }

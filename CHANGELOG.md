@@ -7,6 +7,23 @@ below says plainly whether an upgrade can break a caller.
 
 ## [Unreleased]
 
+### Added
+
+- `Wire` and `Wrap` accept a variadic constructor (#81). Its `...T` is a
+  `[]T` parameter like any other: `Needs(di.AllOf[T]())` fills it with the
+  group, `Needs(di.Optional[[]T]())` with nothing when nothing provides one,
+  and a registered `[]T` value fills it as is, so
+  `app.Wire[*Client](NewClient).Needs(di.AllOf[Option]())` registers a
+  constructor with functional options directly. Without `Needs`, a missing
+  `[]T` says how to fill it, at resolution and in `Validate`. Nothing that
+  registered before is affected: a variadic constructor used to be rejected.
+
+### Fixed
+
+- `Wire` and `Wrap` accepted a nil function of the right type,
+  `(func() *DB)(nil)`, which `Validate` passed and the build failed on with
+  a reflect panic. It is rejected at registration, as `nil` itself was.
+
 ### Fixed
 
 - `Explain` drew an unbuilt `Scoped` service once per binding, so the same
