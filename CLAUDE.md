@@ -612,9 +612,11 @@ above exists to prevent. Mutation-test an exemption before believing it.
 scheduling points and a seed picks who goes next, so `TestMachineScheduled`
 replays one sequence under many orderings with every oracle live. It explores
 rather than verifies. `TestMachineConcurrentShapes` builds op sequences directly,
-since a byte seed must survive four modulos to reach one interleaving; its three
-shapes are what the coverage gap said no random sequence reached. Delete either
-deferred release in `lifecycle.go` and C9 fails.
+since a byte seed must survive four modulos to reach one interleaving; its
+shapes are what the coverage gap said no random sequence reached, the last one
+the build `publish` undoes, which random sequences reached one run in six and
+the generator floor felt. Delete either deferred release in `lifecycle.go` and
+C9 fails.
 
 `FuzzMachine` and `FuzzMachineConcurrent` run the same invariants under
 coverage-guided search; the corpus in `testdata/fuzz/` is committed and CI runs
