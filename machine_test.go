@@ -130,7 +130,7 @@ func decode(data []byte) []op {
 			kind:     opKind(data[i] % uint8(numOpKinds)),
 			scope:    data[i+1] % numScopes,
 			key:      data[i+2] % numKeys,
-			reg:      data[i+3] % 12,
+			reg:      data[i+3] % numShapes,
 			eager:    data[i+4]&1 == 1,
 			override: data[i+4]&2 == 2,
 			wire:     data[i+4]&4 == 4,
@@ -652,10 +652,38 @@ func (m *machine) finish() {
 
 // ---- registration shapes ---------------------------------------------------
 
-// regShape registers one of the shapes for T, chosen by op.reg, so a random
-// sequence exercises lifetimes, hooks, groups, failures and dependencies.
-func regShape[T any](m *machine, s *di.Scope, o op, plain func() T, dep func(*di.Scope) T, wire, wireScoped, wireNeeds any, needs []di.Need) {
-	var b di.Binding[T]
+// The sequential machine's registration shapes, which op.reg selects. The
+// fuzz corpus encodes them as a byte modulo numShapes, so renumbering a shape
+// or adding one reinterprets every saved sequence.
+const (
+	shapeHooks        = iota // OnStart and OnStop; through Wire, declaring the reads asks makes
+	shapeValue               // a Value; through Wire, a Wrap of what serves the key
+	shapeScoped              // Scoped; through Wire, with a dependency left to a descendant
+	shapeGroup               // a group member with OnStart and OnStop
+	shapeWorker              // a Go worker
+	shapeFailing             // a constructor that fails; through Wire, one of the wrong shape
+	shapeDependent           // resolves the next key
+	shapeDraining            // OnDrain and OnStop
+	shapeStartDrain          // OnStart, OnDrain and OnStop
+	shapeRegisters           // registers from its constructor and resolves what it registered
+	shapeRegistersOwn        // registers over its own key from its constructor
+	shapePlain               // a closure with no hooks
+	numShapes
+)
+
+// keyCtors is one key's constructors, one for each way a shape builds it.
+type keyCtors[T any] struct {
+	plain      func() T          // a leaf
+	dep        func(*di.Scope) T // resolves the next key from its scope
+	wire       any               // for Wire: takes the next key
+	wireScoped any               // for a Scoped Wire: takes the scope's name and the next key
+	wireNeeds  any               // for Wire with needs: takes the next key's optional and group
+	needs      []di.Need         // what wireNeeds declares
+}
+
+// regShape registers the shape o.reg names for T, so a random sequence
+// exercises lifetimes, hooks, groups, failures and dependencies.
+func regShape[T any](m *machine, s *di.Scope, o op, c keyCtors[T]) {
 	// Every modelled shape reports its own build and its own hooks, so the
 	// model knows which instance is which without predicting what serves a
 	// key. A Value binding has no constructor to report from and stays
@@ -664,143 +692,138 @@ func regShape[T any](m *machine, s *di.Scope, o op, plain func() T, dep func(*di
 		m.lc.built(scope, o.reg, any(v))
 		return v
 	}
-	built := func(sc *di.Scope, v T) T {
+	// Record optional misses and group reads so Explain can report what
+	// arrived later.
+	ask := func(sc *di.Scope) {
 		if o.asks {
-			// Inside the build, so the miss is recorded and a later
-			// registration of that key in a scope that answered is rejected.
 			askOptional(sc, o.key)
 		}
+	}
+	built := func(sc *di.Scope, v T) T {
+		ask(sc)
 		return builtIn(m.scopeOf(sc), v)
 	}
+	// Each shape calls Provide on a line of its own, so a registration site
+	// in a failure says which shape it was.
+	leaf := func(sc *di.Scope) T { return built(sc, c.plain()) }
 	hook := func(name string) func(context.Context, T) error {
 		return func(_ context.Context, v T) error {
 			m.lc.hookRan(any(v), name)
 			return nil
 		}
 	}
-	noop := func(context.Context, T) error { return nil }
+	var b di.Binding[T]
 	switch o.reg {
-	case 0:
-		if o.wire {
-			// A Wire constructor has no scope handle; a singleton is built in
-			// the scope that registered it. With asks it declares the two
-			// reads with Needs rather than making them from a scope it has
-			// not got, which is the only way the wire path reaches them.
-			ctor := any(func() T { return builtIn(int(o.scope), plain()) })
-			if o.asks {
-				ctor = wireNeeds
-			}
-			b = s.Wire[T](ctor).OnStart(hook("OnStart")).OnStop(hook("OnStop"))
-			if o.asks {
-				b.Needs(needs...)
-			}
-		} else {
-			b = s.Provide(func(sc *di.Scope) T { return built(sc, plain()) }).
-				OnStart(hook("OnStart")).OnStop(hook("OnStop"))
+	case shapeHooks:
+		switch {
+		case o.wire && o.asks:
+			// A Wire constructor has no scope handle to ask from, so it
+			// declares the two reads instead: the only way the wire path
+			// reaches them.
+			b = s.Wire[T](c.wireNeeds).Needs(c.needs...)
+		case o.wire:
+			// A singleton is built in the scope that registered it.
+			b = s.Wire[T](func() T { return builtIn(int(o.scope), c.plain()) })
+		default:
+			b = s.Provide(leaf)
 		}
-	case 1:
+		b.OnStart(hook("OnStart")).OnStop(hook("OnStop"))
+	case shapeValue:
 		if o.wire {
 			// A wrapper over whatever serves the key, or a registration-time
 			// rejection when nothing does. It reports its build in the scope
 			// that resolves it, which for a scoped chain is not the
 			// registering one.
-			b = s.Wrap[T](func(_ T, sn scopeName) T { return reported(m, o, sn, plain()) }).
+			b = s.Wrap[T](func(_ T, sn scopeName) T { return reported(m, o, sn, c.plain()) }).
 				OnStop(hook("OnStop"))
 		} else {
-			b = s.Value(plain()).OnStop(noop)
+			b = s.Value(c.plain()).OnStop(func(context.Context, T) error { return nil })
 		}
-	case 2:
+	case shapeScoped:
 		if o.wire {
-			// Scoped through Wire, with a declared dependency: the one shape
-			// whose dependency Validate has to leave to a descendant.
-			b = s.Wire[T](wireScoped).Scoped().
-				OnStop(hook("OnStop"))
+			// The one shape whose dependency Validate has to leave to a
+			// descendant.
+			b = s.Wire[T](c.wireScoped).Scoped()
 		} else {
-			b = s.Provide(func(sc *di.Scope) T { return built(sc, plain()) }).Scoped().
-				OnStop(hook("OnStop"))
+			b = s.Provide(leaf).Scoped()
 		}
-	case 3:
-		b = s.Provide(func(sc *di.Scope) T { return built(sc, plain()) }).Group().
-			OnStart(hook("OnStart")).OnStop(hook("OnStop"))
-	case 4:
-		b = s.Provide(func(sc *di.Scope) T { return built(sc, plain()) }).
-			Go(func(ctx context.Context, _ T) error {
-				m.runsLive.Add(1)
-				defer m.runsLive.Add(-1)
-				<-ctx.Done()
-				return nil
-			}).OnStop(hook("OnStop"))
-	case 5:
+		b.OnStop(hook("OnStop"))
+	case shapeGroup:
+		b = s.Provide(leaf).Group().OnStart(hook("OnStart")).OnStop(hook("OnStop"))
+	case shapeWorker:
+		b = s.Provide(leaf).Go(func(ctx context.Context, _ T) error {
+			m.runsLive.Add(1)
+			defer m.runsLive.Add(-1)
+			<-ctx.Done()
+			return nil
+		}).OnStop(hook("OnStop"))
+	case shapeFailing:
 		if o.wire {
-			// A constructor of the wrong shape, one per key, rejected at
-			// registration.
-			switch o.key {
-			case 0:
-				b = s.Wire[T](42)
-			case 1:
-				b = s.Wire[T](func(...int) T { return plain() })
-			case 2:
-				b = s.Wire[T](func() {})
-			default:
-				b = s.Wire[T](func() (T, bool) { return plain(), false })
-			}
+			b = wireMalformed(s, o.key, c.plain)
 			break
 		}
-		// A constructor that fails, which resolve turns into an error. With
-		// asks it is also the shape whose decline must not be recorded.
+		// resolve turns the panic into an error. With asks it is also the
+		// shape whose decline must not be recorded.
 		b = s.Provide(func(sc *di.Scope) T {
-			if o.asks {
-				askOptional(sc, o.key)
-			}
+			ask(sc)
 			panic("injected constructor failure")
 		})
-	case 6:
-		// Depends on another key, so chains and cycles arise; through Wire
-		// the dependency is declared, so Validate has something to walk.
+	case shapeDependent:
+		// Chains and cycles arise here; through Wire the dependency is
+		// declared, so Validate has something to walk.
 		if o.wire {
-			b = s.Wire[T](wire)
-		} else {
-			// The one shape where an optional ask meets a dependency of its
-			// own, so a decline is recorded under a chain rather than a leaf.
-			b = s.Provide(func(sc *di.Scope) T {
-				if o.asks {
-					askOptional(sc, o.key)
-				}
-				return dep(sc)
-			})
+			b = s.Wire[T](c.wire)
+			break
 		}
-	case 7:
+		// The one shape where an optional ask meets a dependency of its own,
+		// so a decline is recorded under a chain rather than a leaf.
+		b = s.Provide(func(sc *di.Scope) T {
+			ask(sc)
+			return c.dep(sc)
+		})
+	case shapeDraining:
 		// Draining, where the phase's boundary is known.
-		b = s.Provide(func(sc *di.Scope) T { return built(sc, plain()) }).
-			OnDrain(hook("OnDrain")).OnStop(hook("OnStop"))
-	case 8:
-		b = s.Provide(func(sc *di.Scope) T { return built(sc, plain()) }).
-			OnStart(hook("OnStart")).OnDrain(hook("OnDrain")).OnStop(hook("OnStop"))
-	case 9:
-		// A constructor that registers, and resolves what it registered, so
+		b = s.Provide(leaf).OnDrain(hook("OnDrain")).OnStop(hook("OnStop"))
+	case shapeStartDrain:
+		b = s.Provide(leaf).OnStart(hook("OnStart")).OnDrain(hook("OnDrain")).OnStop(hook("OnStop"))
+	case shapeRegisters:
 		// freeze runs inside a nested lookup with a resolution in flight.
 		b = s.Provide(func(sc *di.Scope) T {
 			m.registerFrom(sc, int(o.scope))
 			_, _ = sc.Resolve[marker]()
-			return built(sc, plain())
+			return built(sc, c.plain())
 		}).OnStop(hook("OnStop"))
-	case 10:
-		// The same, over its own key, which has to be rejected: the nested
-		// resolve would be served the replacement while this one returns the
-		// old value.
+	case shapeRegistersOwn:
+		// Has to be rejected: the nested resolve would be served the
+		// replacement while this one returns the old value.
 		b = s.Provide(func(sc *di.Scope) T {
-			sc.Provide(func(*di.Scope) T { return plain() })
+			sc.Provide(func(*di.Scope) T { return c.plain() })
 			_, _ = sc.Resolve[T]()
-			return built(sc, plain())
+			return built(sc, c.plain())
 		}).OnStop(hook("OnStop"))
 	default:
-		b = s.Provide(func(*di.Scope) T { return plain() })
+		b = s.Provide(func(*di.Scope) T { return c.plain() })
 	}
 	if o.eager {
 		b.Eager()
 	}
 	if o.override {
 		b.Override()
+	}
+}
+
+// wireMalformed registers a constructor Wire rejects at registration, of a
+// different wrong shape per key.
+func wireMalformed[T any](s *di.Scope, key uint8, plain func() T) di.Binding[T] {
+	switch key {
+	case 0:
+		return s.Wire[T](42)
+	case 1:
+		return s.Wire[T](func(...int) T { return plain() })
+	case 2:
+		return s.Wire[T](func() {})
+	default:
+		return s.Wire[T](func() (T, bool) { return plain(), false })
 	}
 }
 
@@ -831,43 +854,46 @@ func askOptional(sc *di.Scope, key uint8) {
 }
 
 func (m *machine) register(s *di.Scope, o op) {
-	// The declared pair, for op.asks on the wire path: a constructor whose
-	// parameters are the optional and the group for the next key, and the
-	// Needs that say so. Both parameters name one key and two types, which is
-	// how Needs matches them.
+	// wireNeeds, for op.asks on the wire path, takes the optional and the
+	// group for the next key: one key and two types, which is how Needs
+	// matches them.
 	switch o.key {
 	case 0:
-		regShape(m, s, o,
-			func() *mk1 { return &mk1{} },
-			func(sc *di.Scope) *mk1 { return &mk1{dep: sc.Get[*mk2]()} },
-			func(d *mk2) *mk1 { return &mk1{dep: d} },
-			func(sn scopeName, d *mk2) *mk1 { return reported(m, o, sn, &mk1{dep: d}) },
-			func(opt *mk2, group []*mk2) *mk1 { return reportedHere(m, o, &mk1{dep: opt}) },
-			[]di.Need{di.Optional[*mk2](), di.AllOf[*mk2]()})
+		regShape(m, s, o, keyCtors[*mk1]{
+			plain:      func() *mk1 { return &mk1{} },
+			dep:        func(sc *di.Scope) *mk1 { return &mk1{dep: sc.Get[*mk2]()} },
+			wire:       func(d *mk2) *mk1 { return &mk1{dep: d} },
+			wireScoped: func(sn scopeName, d *mk2) *mk1 { return reported(m, o, sn, &mk1{dep: d}) },
+			wireNeeds:  func(opt *mk2, group []*mk2) *mk1 { return reportedHere(m, o, &mk1{dep: opt}) },
+			needs:      []di.Need{di.Optional[*mk2](), di.AllOf[*mk2]()},
+		})
 	case 1:
-		regShape(m, s, o,
-			func() *mk2 { return &mk2{} },
-			func(sc *di.Scope) *mk2 { return &mk2{dep: sc.Must(sc.Resolve[*mk3]())} },
-			func(d *mk3) *mk2 { return &mk2{dep: d} },
-			func(sn scopeName, d *mk3) *mk2 { return reported(m, o, sn, &mk2{dep: d}) },
-			func(opt *mk3, group []*mk3) *mk2 { return reportedHere(m, o, &mk2{dep: opt}) },
-			[]di.Need{di.Optional[*mk3](), di.AllOf[*mk3]()})
+		regShape(m, s, o, keyCtors[*mk2]{
+			plain:      func() *mk2 { return &mk2{} },
+			dep:        func(sc *di.Scope) *mk2 { return &mk2{dep: sc.Must(sc.Resolve[*mk3]())} },
+			wire:       func(d *mk3) *mk2 { return &mk2{dep: d} },
+			wireScoped: func(sn scopeName, d *mk3) *mk2 { return reported(m, o, sn, &mk2{dep: d}) },
+			wireNeeds:  func(opt *mk3, group []*mk3) *mk2 { return reportedHere(m, o, &mk2{dep: opt}) },
+			needs:      []di.Need{di.Optional[*mk3](), di.AllOf[*mk3]()},
+		})
 	case 2:
-		regShape(m, s, o,
-			func() *mk3 { return &mk3{} },
-			func(sc *di.Scope) *mk3 { return &mk3{dep: sc.Get[*mk1]()} },
-			func(d *mk1) *mk3 { return &mk3{dep: d} },
-			func(sn scopeName, d *mk1) *mk3 { return reported(m, o, sn, &mk3{dep: d}) },
-			func(opt *mk1, group []*mk1) *mk3 { return reportedHere(m, o, &mk3{dep: opt}) },
-			[]di.Need{di.Optional[*mk1](), di.AllOf[*mk1]()})
+		regShape(m, s, o, keyCtors[*mk3]{
+			plain:      func() *mk3 { return &mk3{} },
+			dep:        func(sc *di.Scope) *mk3 { return &mk3{dep: sc.Get[*mk1]()} },
+			wire:       func(d *mk1) *mk3 { return &mk3{dep: d} },
+			wireScoped: func(sn scopeName, d *mk1) *mk3 { return reported(m, o, sn, &mk3{dep: d}) },
+			wireNeeds:  func(opt *mk1, group []*mk1) *mk3 { return reportedHere(m, o, &mk3{dep: opt}) },
+			needs:      []di.Need{di.Optional[*mk1](), di.AllOf[*mk1]()},
+		})
 	default:
-		regShape(m, s, o,
-			func() mkI { return &mk1{} },
-			func(sc *di.Scope) mkI { _ = sc.Get[*mk2](); return &mk1{} },
-			func(*mk2) mkI { return &mk1{} },
-			func(sn scopeName, _ *mk2) mkI { return reported(m, o, sn, mkI(&mk1{})) },
-			func(opt *mk1, group []*mk1) mkI { return reportedHere(m, o, mkI(&mk1{})) },
-			[]di.Need{di.Optional[*mk1](), di.AllOf[*mk1]()})
+		regShape(m, s, o, keyCtors[mkI]{
+			plain:      func() mkI { return &mk1{} },
+			dep:        func(sc *di.Scope) mkI { _ = sc.Get[*mk2](); return &mk1{} },
+			wire:       func(*mk2) mkI { return &mk1{} },
+			wireScoped: func(sn scopeName, _ *mk2) mkI { return reported(m, o, sn, mkI(&mk1{})) },
+			wireNeeds:  func(opt *mk1, group []*mk1) mkI { return reportedHere(m, o, mkI(&mk1{})) },
+			needs:      []di.Need{di.Optional[*mk1](), di.AllOf[*mk1]()},
+		})
 	}
 }
 

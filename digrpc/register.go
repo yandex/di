@@ -106,7 +106,7 @@ func resolve[H any](ctx context.Context) (H, error) {
 	}
 	impl, err := s.Resolve[H]()
 	if err == nil {
-		if any(impl) == nil {
+		if isNil(impl) {
 			return zero, status.Error(codes.Internal, "digrpc: the service resolved to nil")
 		}
 		return impl, nil
@@ -120,4 +120,16 @@ func resolve[H any](ctx context.Context) (H, error) {
 		return zero, se.GRPCStatus().Err()
 	}
 	return zero, status.Error(codes.Internal, "digrpc: the service could not be built")
+}
+
+// isNil reports whether v is nil or holds a nil pointer, map, slice, func or
+// channel, which an interface does not compare equal to nil.
+func isNil(v any) bool {
+	switch rv := reflect.ValueOf(v); rv.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
 }

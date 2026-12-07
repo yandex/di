@@ -75,13 +75,13 @@ type hookSet struct{ start, drain, stop bool }
 // machine declares. It is the one place the model has to agree with regShape.
 func hooksOfShape(reg uint8) hookSet {
 	switch reg {
-	case 0, 3:
+	case shapeHooks, shapeGroup:
 		return hookSet{start: true, stop: true}
-	case 1, 2, 4, 9, 10:
+	case shapeValue, shapeScoped, shapeWorker, shapeRegisters, shapeRegistersOwn:
 		return hookSet{stop: true}
-	case 7:
+	case shapeDraining:
 		return hookSet{drain: true, stop: true}
-	case 8:
+	case shapeStartDrain:
 		return hookSet{start: true, drain: true, stop: true}
 	}
 	return hookSet{}

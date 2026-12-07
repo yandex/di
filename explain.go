@@ -90,7 +90,7 @@ func (s *Scope) explainOne(sb *strings.Builder, b *binding, owner *state, seen m
 
 	var by []dep
 	if fresh {
-		s.declaredInto(sb, b, holder, "", seen, map[*binding]bool{b: true})
+		s.declaredInto(sb, b, holder, "", seen, map[step]bool{{b, holder}: true})
 	} else {
 		seen[in] = true
 		explainInto(sb, deps, "", seen)
@@ -120,9 +120,10 @@ func namesOf(deps []dep) []string {
 // declaredInto draws the dependencies b declares under an unbuilt node, with
 // dashed edges, looking each up from holder as the build would. A built one
 // continues as its recorded tree; an unbuilt one as its own declaration, or
-// ends the branch if it is a closure. drawn keeps a declared binding from
-// being expanded twice, which a cycle needs.
-func (s *Scope) declaredInto(sb *strings.Builder, b *binding, holder *state, prefix string, seen map[*instance]bool, drawn map[*binding]bool) {
+// ends the branch if it is a closure. drawn keeps a declared node, a binding
+// in the scope it would be built in as Validate's step is, from being expanded
+// twice, which a cycle needs.
+func (s *Scope) declaredInto(sb *strings.Builder, b *binding, holder *state, prefix string, seen map[*instance]bool, drawn map[step]bool) {
 	edges := declared(b, holder)
 	for i, e := range edges {
 		branch, pad := "├╌╌ ", "│   "
@@ -145,7 +146,7 @@ func (s *Scope) declaredInto(sb *strings.Builder, b *binding, holder *state, pre
 		th.mu.Unlock()
 		if in != nil {
 			if seen[in] {
-				sb.WriteString(target.key.String() + ": see above\n")
+				sb.WriteString(seeAbove(target, th))
 				continue
 			}
 			if phase, next, fresh := (dep{in: in, holder: th}).inspect(); !fresh {
@@ -155,11 +156,11 @@ func (s *Scope) declaredInto(sb *strings.Builder, b *binding, holder *state, pre
 				continue
 			}
 		}
-		if drawn[target] {
-			sb.WriteString(target.key.String() + ": see above\n")
+		if drawn[step{target, th}] {
+			sb.WriteString(seeAbove(target, th))
 			continue
 		}
-		drawn[target] = true
+		drawn[step{target, th}] = true
 		sb.WriteString(describe(target, th, "not built") + "\n")
 		s.declaredInto(sb, target, th, prefix+pad, seen, drawn)
 	}
@@ -235,7 +236,7 @@ func explainInto(sb *strings.Builder, deps []dep, prefix string, seen map[*insta
 		if seen[d.in] {
 			// The same instance by another route: named without its subtree,
 			// which says it is one value rather than two of a type.
-			sb.WriteString(d.in.b.key.String() + ": see above\n")
+			sb.WriteString(seeAbove(d.in.b, d.holder))
 			continue
 		}
 		seen[d.in] = true
@@ -243,6 +244,15 @@ func explainInto(sb *strings.Builder, deps []dep, prefix string, seen map[*insta
 		sb.WriteString(describe(d.in.b, d.holder, phase) + "\n")
 		explainInto(sb, next, prefix+pad, seen)
 	}
+}
+
+// seeAbove names a node drawn earlier in the tree, with its scope when it is
+// Scoped, since the tree can hold one under more than one scope.
+func seeAbove(b *binding, holder *state) string {
+	if b.scoped {
+		return b.key.String() + " in " + holder.name + ": see above\n"
+	}
+	return b.key.String() + ": see above\n"
 }
 
 // Graph renders everything built in this scope and its descendants as
@@ -501,90 +511,149 @@ func (s *Scope) Modules() string {
 		st.freeze()
 		chain = append(chain, st)
 	}
-	type module struct {
-		name                              string
-		provides, needs, wraps, unchecked []string
-	}
-	var order []*module
-	byName := map[string]*module{}
-	get := func(name string) *module {
-		if m := byName[name]; m != nil {
-			return m
-		}
-		m := &module{name: name}
-		byName[name] = m
-		order = append(order, m)
-		return m
-	}
-	// Deduped per section as well as per line: a key is listed under
-	// provides and again under unchecked.
-	add := func(list *[]string, line string) {
-		if !slices.Contains(*list, line) {
-			*list = append(*list, line)
-		}
-	}
 	// Ancestors first, so the report reads top-down like the scope tree.
+	var live []found
 	for _, st := range slices.Backward(chain) {
 		for _, b := range st.live() {
-			m := get(moduleLabel(b))
-			if b.inner != nil {
-				add(&m.wraps, shortName(b.key.t)+" ← "+moduleLabel(b.inner))
-			} else {
-				add(&m.provides, shortName(b.key.t))
-			}
-			switch {
-			case b.isValue:
-				continue
-			case b.wants == nil:
-				add(&m.unchecked, shortName(b.key.t))
-				continue
-			}
-			holder := b.holderIn(st, s.st)
-			for _, w := range b.wants {
-				if w.kind == wantGroup {
-					// A group is a set, not one registration, and every member
-					// names its own module under "provides".
-					add(&m.needs, "all of "+shortName(w.k.t))
-					continue
-				}
-				to, _ := holder.lookup(w.k)
-				var from string
-				switch {
-				case to == nil && w.kind == wantOptional:
-					from = "not provided, optional"
-				case to == nil && b.scoped:
-					from = "owed to a resolving scope"
-				case to == nil:
-					from = "not provided"
-				case moduleLabel(to) == m.name:
-					continue // the module's own business
-				default:
-					from = moduleLabel(to)
-				}
-				add(&m.needs, shortName(w.k.t)+" ← "+from)
+			live = append(live, found{b, st})
+		}
+	}
+	r := modulesReport{byName: map[string]*moduleReport{}, names: keyNames(live)}
+	for _, f := range live {
+		r.add(f.b, f.b.holderIn(f.owner, s.st))
+	}
+	return r.String()
+}
+
+// modulesReport is what Modules renders: one report per module, in the order
+// the modules first appear, and the name each key is written with.
+type modulesReport struct {
+	order  []*moduleReport
+	byName map[string]*moduleReport
+	names  map[reflect.Type]string
+}
+
+// moduleReport is one module's lines, by section.
+type moduleReport struct {
+	name                              string
+	provides, needs, wraps, unchecked []string
+}
+
+// keyNames names every key the report mentions as code names it,
+// storage.Store rather than its import path, unless another key would read
+// the same, as math/rand's Rand and math/rand/v2's do: those keep the path.
+func keyNames(live []found) map[reflect.Type]string {
+	spelled := map[string][]reflect.Type{}
+	note := func(t reflect.Type) {
+		if !slices.Contains(spelled[t.String()], t) {
+			spelled[t.String()] = append(spelled[t.String()], t)
+		}
+	}
+	for _, f := range live {
+		note(f.b.key.t)
+		for _, w := range f.b.wants {
+			note(w.k.t)
+		}
+	}
+	names := map[reflect.Type]string{}
+	for short, ts := range spelled {
+		for _, t := range ts {
+			names[t] = short
+			if len(ts) > 1 {
+				names[t] = typeName(t)
 			}
 		}
 	}
+	return names
+}
 
+// add puts b in its module's report: what it provides or wraps, and where
+// each dependency it declares is served from, looked up from holder as the
+// build would.
+func (r *modulesReport) add(b *binding, holder *state) {
+	label := moduleLabel(b)
+	m := r.byName[label]
+	if m == nil {
+		m = &moduleReport{name: label}
+		r.byName[label] = m
+		r.order = append(r.order, m)
+	}
+	name := r.names[b.key.t]
+	if b.inner != nil {
+		addOnce(&m.wraps, name+" ← "+moduleLabel(b.inner))
+	} else {
+		addOnce(&m.provides, name)
+	}
+	switch {
+	case b.isValue:
+		return
+	case b.wants == nil:
+		addOnce(&m.unchecked, name)
+		return
+	}
+	for _, w := range b.wants {
+		if line, ok := r.needLine(b, w, holder); ok {
+			addOnce(&m.needs, line)
+		}
+	}
+}
+
+// needLine is the line w adds under b's needs, or false for a dependency b's
+// module serves for itself.
+func (r *modulesReport) needLine(b *binding, w want, holder *state) (string, bool) {
+	name := r.names[w.k.t]
+	if w.kind == wantGroup {
+		// A group is a set, not one registration, and every member names its
+		// own module under "provides".
+		return "all of " + name, true
+	}
+	to, _ := holder.lookup(w.k)
+	var from string
+	switch {
+	case to == nil && w.kind == wantOptional:
+		from = "not provided, optional"
+	case to == nil && b.scoped:
+		from = "owed to a resolving scope"
+	case to == nil:
+		from = "not provided"
+	case moduleLabel(to) == moduleLabel(b):
+		return "", false // the module's own business
+	default:
+		from = moduleLabel(to)
+	}
+	return name + " ← " + from, true
+}
+
+// addOnce appends line unless the section has it: a key is listed under
+// provides and again under unchecked, so the dedupe is per section.
+func addOnce(section *[]string, line string) {
+	if !slices.Contains(*section, line) {
+		*section = append(*section, line)
+	}
+}
+
+func (r *modulesReport) String() string {
 	var sb strings.Builder
-	for _, m := range order {
+	for _, m := range r.order {
 		sb.WriteString(m.name + "\n")
-		section := func(label string, lines []string) {
-			for _, l := range lines {
-				fmt.Fprintf(&sb, "  %-10s %s\n", label, l)
-				label = "" // named on the first line only
-			}
-		}
 		if len(m.provides) > 0 {
-			section("provides", []string{strings.Join(m.provides, ", ")})
+			writeSection(&sb, "provides", strings.Join(m.provides, ", "))
 		}
-		section("wraps", m.wraps)
-		section("needs", m.needs)
+		writeSection(&sb, "wraps", m.wraps...)
+		writeSection(&sb, "needs", m.needs...)
 		if len(m.unchecked) > 0 {
-			section("unchecked", []string{strings.Join(m.unchecked, ", ") + " (closures: needs known when they run)"})
+			writeSection(&sb, "unchecked", strings.Join(m.unchecked, ", ")+" (closures: needs known when they run)")
 		}
 	}
 	return sb.String()
+}
+
+// writeSection writes one line per entry, naming the section on the first.
+func writeSection(sb *strings.Builder, label string, lines ...string) {
+	for _, l := range lines {
+		fmt.Fprintf(sb, "  %-10s %s\n", label, l)
+		label = ""
+	}
 }
 
 // moduleLabel names the module a binding was registered from, or says that
@@ -594,18 +663,4 @@ func moduleLabel(b *binding) string {
 		return "registered directly"
 	}
 	return b.module
-}
-
-// shortName is a key with its package named as code names it, storage.Store
-// rather than the import path, to match the module labels beside it. Explain
-// keeps the full path, since an error must not confuse two packages of one
-// name.
-func shortName(t reflect.Type) string {
-	if t.PkgPath() != "" {
-		return t.PkgPath()[strings.LastIndex(t.PkgPath(), "/")+1:] + "." + t.Name()
-	}
-	if t.Kind() == reflect.Pointer {
-		return "*" + shortName(t.Elem())
-	}
-	return t.String()
 }

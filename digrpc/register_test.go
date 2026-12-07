@@ -224,6 +224,38 @@ func TestRegisterAcceptsTheServiceInterface(t *testing.T) {
 	}
 }
 
+// A nil H is a nil pointer as much as a nil interface, and one inside the
+// interface too: neither compares equal to nil as an any, and both reached
+// the generated handler.
+func TestRegisterRejectsATypedNilService(t *testing.T) {
+	for name, register := range map[string]func(grpc.ServiceRegistrar, *grpc.ServiceDesc){
+		"pointer":   digrpc.Register[*health],
+		"interface": digrpc.Register[grpc_health_v1.HealthServer],
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := di.Test(t)
+			app.Use(digrpc.Module)
+			app.Wire[*health](func() *health { return nil }).Scoped()
+			app.Wire[grpc_health_v1.HealthServer](func(h *health) grpc_health_v1.HealthServer { return h }).Scoped()
+			srv := grpc.NewServer(digrpc.New(app).Options()...)
+			register(srv, &grpc_health_v1.Health_ServiceDesc)
+			client := grpc_health_v1.NewHealthClient(dial(t, srv))
+
+			_, err := client.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{})
+			if st := status.Convert(err); st.Code() != codes.Internal || !strings.Contains(st.Message(), "nil") {
+				t.Errorf("unary: %v, want Internal naming nil", err)
+			}
+			w, err := client.Watch(t.Context(), &grpc_health_v1.HealthCheckRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Recv(); status.Code(err) != codes.Internal {
+				t.Errorf("stream: %v, want Internal", err)
+			}
+		})
+	}
+}
+
 // TestRegisterServesAMethodNamedApartFromItsGoMethod: protoc-gen-go-grpc puts
 // the proto name in MethodName and CamelCases the Go method, so an rpc
 // get_user is served by GetUser.

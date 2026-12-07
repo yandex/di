@@ -12,6 +12,8 @@ package di_test
 // (pass 4) is the fourth of the seven narrower passes that preceded those
 // reviews, each checked against the code before the instance-phase refactor.
 // (fx review) is the comparison with uber/fx, checked against 3728d76.
+// (readability review) is the readability and complexity review, checked
+// against 1c4c0b2.
 // An untagged test comes from the first of those passes, or from the
 // generators, which its own comment says. Several fail by hanging rather than
 // by reporting, which is why each bounds its own wait instead of relying on

@@ -334,12 +334,19 @@ frames `register` tells it to — `TestRegistrationSiteNamesTheCaller` guards th
 count.
 
 `Explain` draws `wants` under an unbuilt node with dashed edges (`declaredInto`)
-and switches to the recorded tree wherever a declared dependency is built;
+and switches to the recorded tree wherever a declared dependency is built; a
+declared node is a binding *and* holder, as `Validate`'s `step` is, so a
+`Scoped` binding reached under two holders is drawn under both, and its
+"see above" names the holder (`seeAbove`).
 `declaredBy` reads only committed registrations (`peek`), so a root `Explain`
 cannot reject a child's pending batch. `Graph` lists built instances only.
-`Modules` groups live bindings by `binding.module`, resolving each binding's
-`wants` from its holder, with `shortName` keys; its dedupe set is keyed by
-section as well as line. The guide pins both in `examples/guide/testdata/`.
+`Modules` groups live bindings by `binding.module` into a `modulesReport`,
+resolving each binding's `wants` from its holder, and names keys by
+`reflect.Type.String()` (`*rand.Rand`, never the import path's last element)
+unless two keys in the report would read the same, which keep their paths
+(`keyNames`): its dedupe is by line, so a shared name would drop a key. It
+dedupes per section as well as per line. The guide pins both in
+`examples/guide/testdata/`.
 
 **`Wrap` binds at registration.** `Wrap[T]` finds what serves `T` when called —
 `state.current` reads this scope's pending batch and index *without* freezing,
@@ -762,7 +769,7 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   waiting out another Stop's drain and the deadline on that wait, `visit`
   timing out on a scope another Stop owns, `stopContext`'s fallback when
   nothing recorded a Stop, `hold`'s contended branches and the `nil, false`
-  they make `resolve` return, `freeze`'s "it has already been resolved"
+  they make `resolve` return, `admit`'s "it has already been resolved"
   (which needs a resolution held across a parallel first use), `readGroup`
   with no instance to record on, `phaseWord`'s "failed" without an error and
   its "unknown" arm, and `moduleName` of a function reflect cannot name. The

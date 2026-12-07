@@ -1,6 +1,8 @@
 package di_test
 
 import (
+	randv1 "math/rand"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -122,5 +124,30 @@ func TestModulesReportsNeeds(t *testing.T) {
 	}
 	if v := app.Validate(); v.Err() != nil || len(v.Unchecked) != 0 {
 		t.Fatalf("the module is fully declared: %v %v", v.Err(), v.Unchecked)
+	}
+}
+
+// A key is named as code names it, by its package's name, not by the last
+// element of its import path: math/rand/v2's Rand is *rand.Rand, as reflect
+// spells it, and a slice of it is too. Two keys that would read the same keep
+// their import paths, or one would vanish into the other. (readability review)
+func TestModulesNamesAPackageByItsName(t *testing.T) {
+	app := di.New()
+	app.Value(rand.New(rand.NewPCG(1, 2)))
+	app.Wire[[]*rand.Rand](func(r *rand.Rand) []*rand.Rand { return []*rand.Rand{r} })
+
+	want := `registered directly
+  provides   *rand.Rand, []*rand.Rand
+`
+	if got := app.Modules(); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+
+	app.Value(randv1.New(randv1.NewSource(1)))
+	want = `registered directly
+  provides   *math/rand/v2.Rand, []*rand.Rand, *math/rand.Rand
+`
+	if got := app.Modules(); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }

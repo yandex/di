@@ -695,6 +695,36 @@ func TestExplainDeclaredEdgesOfAScopedBindingFollowTheScope(t *testing.T) {
 `)
 }
 
+// A declared node is a binding in the scope it would be built in, as in
+// Validate: a Scoped binding reached under two holders is drawn under both,
+// and a repeat names its holder. Keyed by binding alone, the root branch,
+// where *xReq is missing, read "see above". (readability review)
+func TestExplainDeclaredScopedBindingIsDrawnPerHolder(t *testing.T) {
+	root := di.New()
+	root.Wire[*xUser](newXUser).Scoped()
+	root.Wire[*xC](func(*xUser) *xC { return &xC{} })
+	root.Wire[*xD](func(*xUser) *xD { return &xD{} })
+	req := root.Child("request")
+	req.Value(&xReq{})
+	req.Wire[*xB](func(*xUser) *xB { return &xB{} }).Scoped()
+	req.Wire[*xSvc](func(*xUser, *xB, *xC, *xD) *xSvc { return &xSvc{} })
+
+	wantExplain(t, req.Explain[*xSvc](), `*xSvc: singleton in request, not built
+├╌╌ *xUser: scoped in request, not built
+│   └╌╌ *xReq: value in request, not built
+├╌╌ *xB: scoped in request, not built
+│   └╌╌ *xUser in request: see above
+├╌╌ *xC: singleton in root, not built
+│   └╌╌ *xUser: scoped in root, not built
+│       └╌╌ *xReq: not provided
+└╌╌ *xD: singleton in root, not built
+    └╌╌ *xUser in root: see above
+`)
+	if err := req.Validate().Err(); !errors.Is(err, di.ErrNotProvided) {
+		t.Fatalf("Validate: got %v, want the *xReq the root cannot provide", err)
+	}
+}
+
 // Declared edges are drawn from what is registered, and drawing them builds
 // nothing and commits nothing in a descendant.
 func TestExplainDeclaredEdgesBuildNothing(t *testing.T) {

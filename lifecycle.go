@@ -637,21 +637,12 @@ func (s *Scope) Context() context.Context {
 // after every constructor and start hook it runs has returned, so none of
 // those may wait on it.
 //
-// A server binds its listener in OnStart, so a busy port fails the start,
-// and serves from its worker only once the whole start has succeeded:
+// A worker waits on it to serve only once the whole start has succeeded, and
+// on its context to release what its start hook took when the start rolls
+// back, as [golang.yandex/di/dihttp.Serve] does and the [server example]
+// spells out.
 //
-//	Go(func(ctx context.Context, srv *http.Server) error {
-//		select {
-//		case <-s.Ready():
-//		case <-ctx.Done():
-//			_ = ln.Close() // the start failed and rolled back
-//			return nil
-//		}
-//		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
-//			return err
-//		}
-//		return nil
-//	})
+// [server example]: https://github.com/yandex/di/blob/main/examples/server/main.go
 func (s *Scope) Ready() <-chan struct{} {
 	for st := s.st; ; st = st.parent {
 		if r := st.start.Load(); r != nil && r.ctx.Load() != nil {
