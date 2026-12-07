@@ -256,8 +256,9 @@ func main() {
 	app.Wire[*http.Server](func(h http.Handler) *http.Server { return &http.Server{Addr: ":8080", Handler: h} }).
 		Eager().
 		OnStart(func(ctx context.Context, srv *http.Server) (err error) {
-			// Bind synchronously so a busy port fails Start.
-			ln, err = net.Listen("tcp", srv.Addr)
+			// Bind synchronously so a busy port fails Start; ctx bounds the bind.
+			var lc net.ListenConfig
+			ln, err = lc.Listen(ctx, "tcp", srv.Addr)
 			if err == nil {
 				log.Println("listening on", ln.Addr())
 			}
