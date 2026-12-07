@@ -2,6 +2,7 @@ package di_test
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -388,4 +389,96 @@ func TestValidateWalksAProvidedOptional(t *testing.T) {
 	if v := s.Validate(); !errors.Is(v.Err(), di.ErrNotProvided) {
 		t.Fatalf("the optional's own dependency should be checked: %v", v.Err())
 	}
+}
+
+// valGap is a dependency nothing provides.
+type valGap struct{}
+
+// A Scoped registration this scope shadows is never built here, since its key
+// resolves to the scope's own from here and below. Walked as if it were, what
+// only it needs was an error with stubs and owed without. What the scope does
+// reach is still walked: the registration a wrapper here wraps, and every
+// group member. (pre-1.0 review)
+func TestValidateSkipsAScopedRegistrationThisScopeShadows(t *testing.T) {
+	app := di.New()
+	app.Wire[*valUser](func(*valReq, *valGap) *valUser { return nil }).Scoped()
+	req := app.Child("request")
+	req.Value(&valReq{})
+	req.Wire[*valUser](newValUser).Scoped()
+	if v := req.Validate(di.Provided[*valReq]()); v.Err() != nil {
+		t.Fatalf("with stubs: %v", v.Err())
+	}
+	if v := req.Validate(); v.Err() != nil || len(v.Owed) != 0 {
+		t.Fatalf("without stubs: %v / %v", v.Err(), v.Owed)
+	}
+	if v := app.Validate(); !has(v.Owed, "valGap") {
+		t.Fatalf("from the root, which resolves it, *valGap is owed: %v", v.Owed)
+	}
+
+	wrapped := app.Child("wrapped")
+	wrapped.Wrap[*valUser](func(u *valUser) *valUser { return u })
+	if err := wrapped.Validate(di.Provided[*valReq]()).Err(); !strings.Contains(fmt.Sprint(err), "valGap") {
+		t.Fatalf("a wrapper here builds it here: want *valGap, got %v", err)
+	}
+
+	group := di.New()
+	group.Wire[valRoute](func(*valGap) valRoute { return valRoute{} }).Scoped().Group()
+	member := group.Child("member")
+	member.Wire[valRoute](func() valRoute { return valRoute{} }).Scoped().Group()
+	if err := member.Validate(di.Provided[*valReq]()).Err(); !strings.Contains(fmt.Sprint(err), "valGap") {
+		t.Fatalf("All reaches every member: want *valGap, got %v", err)
+	}
+}
+
+// Two cycles over the same keys in two scopes are two failures, each naming
+// the registrations and the scope it runs through. Keyed by key names alone,
+// the second was dropped, and the one reported named no site. (pre-1.0 review)
+func TestValidateReportsEachCycleWithItsSites(t *testing.T) {
+	root := di.New()
+	root.Wire[*valA](newValA)
+	root.Wire[*valB](newValB)
+	child := root.Child("child")
+	child.Wire[*valA](newValA)
+	child.Wire[*valB](newValB)
+
+	v := child.Validate()
+	if len(v.Errors) != 2 {
+		t.Fatalf("want one cycle per scope, got %v", v.Errors)
+	}
+	for i, scope := range []string{"root", "child"} {
+		msg := v.Errors[i].Error()
+		if !errors.Is(v.Errors[i], di.ErrCycle) || !strings.Contains(msg, "valA in "+scope+", provided at ") ||
+			!strings.Contains(msg, "valB in "+scope+", provided at ") || !strings.Contains(msg, "validate_test.go:") {
+			t.Fatalf("the cycle in %s should name its members' scope and sites: %s", scope, msg)
+		}
+	}
+}
+
+func valRequestModule(s *di.Scope) { s.Wire[*valUser](newValUser).Scoped() }
+
+// What a Scoped registration misses names its module, as every other line of
+// a report does. (pre-1.0 review)
+func TestValidateScopedLinesNameTheModule(t *testing.T) {
+	app := di.New()
+	app.Use(valRequestModule)
+	if v := app.Validate(); !has(v.Owed, "provided at di_test.valRequestModule (") {
+		t.Fatalf("owed line without the module: %v", v.Owed)
+	}
+	err := app.Validate(di.Provided[*valGap]()).Err()
+	if !strings.Contains(fmt.Sprint(err), "provided at di_test.valRequestModule (") {
+		t.Fatalf("error without the module: %v", err)
+	}
+}
+
+// A constructor without parameters declares that it needs nothing, so it is
+// checked rather than listed as unchecked, and a Need matches none of its
+// parameters. (pre-1.0 review)
+func TestValidateZeroArityConstructorsAreDeclared(t *testing.T) {
+	s := di.New()
+	s.Wire[*valDB](func() *valDB { return &valDB{} })
+	s.Wrap[*valDB](func(db *valDB) *valDB { return db })
+	if v := s.Validate(); v.Err() != nil || len(v.Unchecked) != 0 {
+		t.Fatalf("got %v / unchecked %v", v.Err(), v.Unchecked)
+	}
+	rejected(t, "matches no", func() { s.Wire[*valRepo](func() *valRepo { return nil }).Needs(di.Optional[*valDB]()) })
 }

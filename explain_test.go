@@ -796,3 +796,56 @@ xRoute: singleton group member in root, not built
 declared by: *xRouter in root
 `)
 }
+
+// A Scoped declarer is built in the scope that resolves it, so from a request
+// scope it declares the request it would be given there. Looked up from the
+// root, where it was registered, it declared nothing. One the request scope
+// shadows is not built there and declares nothing for it. (pre-1.0 review)
+func TestExplainDeclaredByAScopedDeclarerFollowsTheScope(t *testing.T) {
+	root := di.New()
+	root.Wire[*xUser](newXUser).Scoped()
+	req := root.Child("request")
+	req.Value(&xReq{})
+	wantExplain(t, req.Explain[*xReq](), `*xReq: value in request, not built
+declared by: *xUser in request
+`)
+	req.Get[*xUser]()
+	wantExplain(t, req.Explain[*xReq](), `*xReq: value in request, built
+needed by: *xUser in request
+`)
+
+	own := root.Child("own")
+	own.Value(&xReq{})
+	own.Wire[*xUser](func() *xUser { return &xUser{} }).Scoped()
+	wantExplain(t, own.Explain[*xReq](), `*xReq: value in own, not built
+`)
+
+	// Built in one request scope, the declarer is still unbuilt in another.
+	app := di.New()
+	app.Value(&xReq{})
+	app.Wire[*xUser](newXUser).Scoped()
+	app.Child("one").Get[*xUser]()
+	wantExplain(t, app.Child("two").Explain[*xReq](), `*xReq: value in root, built
+needed by: *xUser in one
+declared by: *xUser in two
+`)
+}
+
+// A node is one line however many lines its error has: the newlines of
+// errors.Join broke the tree. (pre-1.0 review)
+func TestExplainKeepsAFailedNodeOnOneLine(t *testing.T) {
+	s := di.New()
+	s.Wire[*xD](func() (*xD, error) { return nil, errors.Join(errors.New("first"), errors.New("second")) })
+	s.Wire[*xC](newXC)
+	if _, err := s.Resolve[*xC](); err == nil {
+		t.Fatal("want the build to fail")
+	}
+	wantExplain(t, s.Explain[*xC](), `*xC: singleton in root, failed: di: building *xC: di: building *xD: first; second
+`)
+
+	r := di.New()
+	r.Wire[*xD](func() (*xD, error) { return nil, errors.New("first\r\nsecond\rthird") })
+	_, _ = r.Resolve[*xD]()
+	wantExplain(t, r.Explain[*xD](), `*xD: singleton in root, failed: di: building *xD: first; second; third
+`)
+}

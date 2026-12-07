@@ -1,31 +1,35 @@
 package di
 
-// Checking the declared graph. Only a Wire constructor declares its
-// dependencies; a Provide closure reveals them as it runs and is reported as
-// unchecked. Nothing here resolves or builds: it reads bindings and their
-// declared lists after committing pending registrations, as a lookup would.
+// Checking the declared graph. Wire and Wrap declare their dependencies; a
+// Provide closure reveals them as it runs and is reported as unchecked.
+// Nothing here resolves or builds: it reads bindings and their declared lists
+// after committing pending registrations, as a lookup would.
 
 import (
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 )
 
 // Validation is what Validate found.
 type Validation struct {
 	// Errors are the failures the declared graph proves: a dependency nothing
-	// provides, a cycle among Wire constructors, or a singleton that would
+	// provides, a cycle among declared constructors, or a singleton that would
 	// build a Scoped service in its own scope, where that service's
 	// dependencies are not provided. Each wraps ErrNotProvided or ErrCycle.
 	Errors []error
 	// Owed lists the dependencies of Scoped bindings that this scope does not
-	// provide. A Scoped service is built in the scope that resolves it, so
-	// these are left to that scope: call Validate from there, or say what it
-	// will hold with Provided stubs, and they are checked as errors instead.
+	// provide, one human-readable line each. A Scoped service is built in the
+	// scope that resolves it, so these are left to that scope: called from
+	// there, Validate no longer owes what that scope provides, and still owes
+	// what it does not. Only stubs make them errors: given any Provided stub,
+	// nothing is owed, and what neither the scope nor the stubs provide is in
+	// Errors.
 	Owed []string
-	// Unchecked lists the Provide constructors in the chain, whose
-	// dependencies are known only once they run.
+	// Unchecked lists the Provide closures in the chain, whose dependencies
+	// are known only once they run, one human-readable line each.
 	Unchecked []string
 }
 
@@ -49,22 +53,18 @@ func (v Validation) Err() error { return errors.Join(v.Errors...) }
 // Like Explain, Validate commits pending registrations as a resolution would,
 // so a configuration this scope would reject is reported by the same panic.
 func (s *Scope) Validate(stubs ...Stub) Validation {
-	var chain []*state
-	for st := s.st; st != nil; st = st.parent {
-		st.freeze()
-		chain = append(chain, st)
-	}
 	v := &validator{seen: map[string]bool{}, done: map[visit]bool{}, stubs: map[key]bool{}}
 	for _, st := range stubs {
 		v.stubs[st.k] = true
 	}
-	// Ancestors first, so a report reads top-down like the scope tree.
-	for _, st := range slices.Backward(chain) {
+	for _, st := range s.st.frozenChain() {
 		for _, b := range st.live() {
 			switch {
 			case b.isValue:
-			case b.wants == nil:
+			case !b.declares:
 				v.out.Unchecked = append(v.out.Unchecked, fmt.Sprintf("%s (provided at %s)", b.key, b.where()))
+			case b.scoped && !s.st.resolves(b, st):
+				// A Scoped registration this scope shadows is never built here.
 			case b.scoped:
 				v.walk(b, s.st, lenient, nil)
 			default:
@@ -73,6 +73,19 @@ func (s *Scope) Validate(stubs ...Stub) Validation {
 		}
 	}
 	return v.out
+}
+
+// frozenChain commits the pending registrations of this scope and its
+// ancestors, as a resolution would, and returns them root first, so a report
+// reads top-down like the scope tree.
+func (st *state) frozenChain() []*state {
+	var chain []*state
+	for ; st != nil; st = st.parent {
+		st.freeze()
+		chain = append(chain, st)
+	}
+	slices.Reverse(chain)
+	return chain
 }
 
 // live returns the bindings that can serve a key from this scope, in
@@ -104,11 +117,22 @@ func (st *state) live() []*binding {
 	return out
 }
 
+// resolves reports whether a resolution from st reaches b, which owner
+// registered, by b's key: b is what st finds for the key or a link of that
+// registration's wrapper chain, or b is a group member on st's chain.
+func (st *state) resolves(b *binding, owner *state) bool {
+	if b.group {
+		return st.descendsFrom(owner)
+	}
+	return servesThrough(peek(st, b.key), b)
+}
+
 type validator struct {
-	out   Validation
-	seen  map[string]bool // lines already reported, and cycles by their members
-	done  map[visit]bool  // nodes fully explored, so a diamond is walked once
-	stubs map[key]bool    // what the resolving scope will hold, by the caller's word; any at all describe it, so nothing is owed
+	out    Validation
+	seen   map[string]bool // lines already reported
+	cycles [][]step        // cycles already reported, by their members
+	done   map[visit]bool  // nodes fully explored, so a diamond is walked once
+	stubs  map[key]bool    // what the resolving scope will hold, by the caller's word; any at all describe it, so nothing is owed
 }
 
 // Stub names a key the scope resolving a Scoped binding will provide, for
@@ -173,7 +197,7 @@ func (v *validator) walk(b *binding, holder *state, md mode, path []step) {
 			v.missing(k, e.hint, b, holder, md, path)
 		case onPath >= 0:
 			v.cycle(path[onPath:], k)
-		case dep.wants == nil:
+		case !dep.declares:
 			// A Provide closure or a Value declares nothing to follow.
 		case dep.scoped:
 			v.walk(dep, holder, md, path)
@@ -190,9 +214,9 @@ func (v *validator) missing(k key, hint string, b *binding, holder *state, md mo
 	switch {
 	case md == cyclesOnly:
 	case md == lenient && len(v.stubs) > 0:
-		v.err(fmt.Errorf("di: %s: %w by this scope or the stubs (needed by %s; scoped, provided at %s)%s", k, ErrNotProvided, keysOf(path), b.site, hint))
+		v.err(fmt.Errorf("di: %s: %w by this scope or the stubs (needed by %s; scoped, provided at %s)%s", k, ErrNotProvided, keysOf(path), b.where(), hint))
 	case md == lenient:
-		v.owed(fmt.Sprintf("%s: needed by %s (scoped, provided at %s)%s", k, b.key, b.site, hint))
+		v.owed(fmt.Sprintf("%s: needed by %s (scoped, provided at %s)%s", k, b.key, b.where(), hint))
 	case len(path) > 1:
 		v.err(fmt.Errorf("di: %s: %w in scope %s (needed by %s; %s is Scoped, so the singleton %s would build it there)%s",
 			k, ErrNotProvided, holder.name, keysOf(path), b.key, path[0].b.key, hint))
@@ -201,18 +225,21 @@ func (v *validator) missing(k key, hint string, b *binding, holder *state, md mo
 	}
 }
 
-// cycle reports the members once however many turns reach them.
+// cycle reports a cycle once however many turns reach it, telling cycles apart
+// by their members, each a binding in the scope it would be built in, and
+// naming each member's scope and site.
 func (v *validator) cycle(members []step, closing key) {
-	names := make([]string, len(members))
+	if slices.ContainsFunc(v.cycles, func(c []step) bool {
+		return len(c) == len(members) && !slices.ContainsFunc(members, func(m step) bool { return !slices.Contains(c, m) })
+	}) {
+		return
+	}
+	v.cycles = append(v.cycles, slices.Clone(members))
+	where := make([]string, len(members))
 	for i, m := range members {
-		names[i] = m.b.key.String()
+		where[i] = fmt.Sprintf("%s in %s, provided at %s", m.b.key, m.holder.name, m.b.where())
 	}
-	slices.Sort(names)
-	id := "cycle " + fmt.Sprint(names)
-	if !v.seen[id] {
-		v.seen[id] = true
-		v.err(fmt.Errorf("di: %w: %s -> %s", ErrCycle, keysOf(members), closing))
-	}
+	v.err(fmt.Errorf("di: %w: %s -> %s (%s)", ErrCycle, keysOf(members), closing, strings.Join(where, "; ")))
 }
 
 func (v *validator) err(e error) {

@@ -1139,13 +1139,15 @@ di: *net/http.Request: not provided in scope root (needed by [*main.Mailer *main
 
 | Call | Returns |
 |---|---|
-| `s.Validate()` | A `Validation`. `Err()` joins `Errors`, the failures the declared graph proves. `Owed` lists what a `Scoped` binding needs that this scope does not provide, left to the scope that resolves it. `Unchecked` lists the `Provide` closures. |
+| `s.Validate()` | A `Validation`. `Err()` joins `Errors`, the failures the declared graph proves. `Owed` lists what a `Scoped` binding needs that this scope does not provide, left to the scope that resolves it. `Unchecked` lists the `Provide` closures. `Owed` and `Unchecked` are human-readable lines. |
 | `s.Validate(di.Provided[T]()...)` | The same check as the resolving scope would make it, told that it holds a `T`. With stubs nothing is owed: what neither the scope nor the stubs provide is an error. |
 
 A `Scoped` binding is checked as the calling scope would resolve it, so what
-that scope does not provide is owed rather than wrong. Call `Validate` from
-the scope that will provide it, or say what it holds with
-`di.Provided[T]()`.
+that scope does not provide is owed rather than wrong. Called from the scope
+that will provide it, `Validate` no longer owes what that scope holds, but
+what it does not hold is still owed: only `di.Provided[T]()` stubs turn the
+rest into errors. A `Scoped` binding the calling scope shadows is not checked
+from there, since that scope never builds it.
 
 ### Explain, Graph and Modules
 

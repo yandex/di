@@ -24,7 +24,8 @@ type binding struct {
 	eager    bool
 	override bool   // declared to replace an earlier registration of the key
 	isValue  bool   // registered with Value: lifetimes do not apply
-	wants    []want // the parameters of a Wire constructor; nil for a Provide closure
+	declares bool   // registered with Wire or Wrap, so wants is all the build resolves besides what a wrapper wraps
+	wants    []want // the constructor's parameters, past a wrapper's first
 	build    func(*Scope) any
 
 	// inner is the registration a Wrap composes over, bound when Wrap is
@@ -192,7 +193,7 @@ func (s *Scope) Wire[T any](ctor any) Binding[T] {
 		args := make([]reflect.Value, len(wants))
 		s.arguments(wants, args)
 		return call(invoke, args, fails, served)
-	}, func(b *binding) { b.wants = wants })
+	}, func(b *binding) { b.wants, b.declares = wants, true })
 	return Binding[T]{s, b}
 }
 
@@ -246,7 +247,7 @@ func (s *Scope) Wrap[T any](fn any) Binding[T] {
 		s.arguments(wants, args[1:])
 		return call(invoke, args, fails, served)
 	}, func(b *binding) {
-		b.inner, b.innerAt, b.wants = inner, at, wants // freeze gives it the inner's lifetime; register marks inner
+		b.inner, b.innerAt, b.wants, b.declares = inner, at, wants, true // freeze gives it the inner's lifetime; register marks inner
 	})
 	return Binding[T]{s, b}
 }
@@ -484,9 +485,9 @@ func function(name, role string, fn any, served reflect.Type) (invoke func([]ref
 	return invoke, ft, ft.NumOut() == 2
 }
 
-// want is one parameter of a Wire constructor: the key it resolves, the
-// parameter's own type, and how the parameter is filled. Binding.Needs is the
-// only thing that changes a kind.
+// want is one parameter of a Wire constructor or a Wrap wrapper: the key it
+// resolves, the parameter's own type, and how the parameter is filled.
+// Binding.Needs is the only thing that changes a kind.
 type want struct {
 	k        key          // the dependency; for a group, the member type
 	param    reflect.Type // the parameter's type, which for a group is a slice of k.t
@@ -649,8 +650,8 @@ func (b Binding[T]) Override() Binding[T] {
 	return b.edit(func(b *binding) { b.override = true })
 }
 
-// Need says how one parameter of a Wire constructor is resolved, for
-// Binding.Needs. Make one with Optional or AllOf.
+// Need says how one parameter of a Wire constructor or a Wrap wrapper is
+// resolved, for Binding.Needs. Make one with Optional or AllOf.
 type Need struct {
 	k    key
 	kind wantKind
@@ -704,7 +705,7 @@ func AllOf[T any]() Need {
 func (b Binding[T]) Needs(needs ...Need) Binding[T] {
 	at := callsite(1)
 	return b.edit(func(b *binding) {
-		if b.wants == nil {
+		if !b.declares {
 			panic(fmt.Sprintf("di: %s (provided at %s): Needs at %s applies to a Wire or Wrap constructor, whose parameters are known; a closure resolves what it needs itself",
 				b.key, b.where(), at))
 		}

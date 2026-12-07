@@ -391,12 +391,12 @@ never left half done.
 - **Edges, while constructors run.** Each resolution appends the instance it
   produced to the asking instance's dependency list. `Explain` and `Graph`
   draw it; nothing in the build, start or stop machinery reads it.
-- **Declared parameters, at registration.** A `Wire` constructor reports its
-  parameter types, so `Validate` can walk the graph before anything is built
-  and `Explain` can draw a service that does not exist yet. Two parameters
-  cannot be read off a type alone — a group and one that may go unprovided —
-  so `Needs` says which they are, matching `di.AllOf[T]()` to a `[]T` (a
-  variadic `...T` is one) and `di.Optional[T]()` to a `T`. They fill exactly as `All` and `Maybe` do; what
+- **Declared parameters, at registration.** A `Wire` constructor or a `Wrap`
+  wrapper reports its parameter types, so `Validate` can walk the graph
+  before anything is built and `Explain` can draw a service that does not
+  exist yet. Two parameters cannot be read off a type alone — a group and
+  one that may go unprovided — so `Needs` says which they are, matching
+  `di.AllOf[T]()` to a `[]T` (a variadic `...T` is one) and `di.Optional[T]()` to a `T`. They fill exactly as `All` and `Maybe` do; what
   the marker buys is that the parameter stays in the declared graph, where a
   closure calling `All` or `Maybe` takes the whole constructor out of it.
 - **Events, as things happen.** Observers see a `build`, `start`, `drain` and
@@ -419,10 +419,17 @@ provides it, so what *it* needs is still checked.
 that registered it. A `Scoped` registration is checked as the calling scope
 would resolve it, and what that scope does not provide is owed rather than an
 error, because a descendant may provide it; `di.Provided[T]()` stubs say what
-that descendant holds, and with them anything unmet is an error. A singleton
-that would build a `Scoped` service in its own scope, where that service's
-dependencies are not, is an error whatever a descendant holds, because a
-singleton never builds in a descendant.
+that descendant holds, and with them anything unmet is an error. Calling
+`Validate` from the descendant itself discharges what it provides, but what
+it does not provide is still owed: only stubs make it an error. A `Scoped`
+registration the calling scope shadows is not checked from there, since that
+scope never builds it. A singleton that would build a `Scoped` service in its
+own scope, where that service's dependencies are not, is an error whatever a
+descendant holds, because a singleton never builds in a descendant.
+
+A cycle is one per set of members, each a registration in the scope it would
+be built in, so the same keys cycling in two scopes are two errors, each
+naming its members' scopes and sites.
 
 ## Design notes
 
@@ -446,7 +453,7 @@ would be a wait on itself. `Shutdown` never blocks.
 **Closures are unchecked.** A `Provide` closure's dependencies are known only
 once it runs, so a missing dependency of a lazy closure surfaces on first
 resolution, or at `Start` if the service is eager. `Validate` checks what
-`Wire` declares and lists the closures as unchecked
+`Wire` and `Wrap` declare and lists the closures as unchecked
 ([#3](https://github.com/yandex/di/issues/3)).
 
 ## Where this lives in the source
