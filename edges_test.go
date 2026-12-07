@@ -25,16 +25,11 @@ type (
 	edgeMissing struct{}
 )
 
-// Binding.Owner is the scope a binding was registered through, and so is the
-// deprecated Binding.Scope it replaces.
+// Binding.Owner is the scope a binding was registered through.
 func TestBindingOwner(t *testing.T) {
 	app := di.New()
-	b := app.Value(&edgeA{})
-	if b.Owner() != app {
+	if b := app.Value(&edgeA{}); b.Owner() != app {
 		t.Errorf("Owner() = %p, want %p", b.Owner(), app)
-	}
-	if b.Scope() != app { //nolint:staticcheck // the deprecated accessor still answers
-		t.Errorf("Scope() = %p, want %p", b.Scope(), app)
 	}
 }
 

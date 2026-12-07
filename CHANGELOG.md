@@ -7,8 +7,13 @@ below says plainly whether an upgrade can break a caller.
 
 ## [Unreleased]
 
-No caller can tell the difference: a few unreachable branches are gone and
-nothing else in the library moves.
+`Binding.Scope` is gone. **An upgrade breaks a caller** that still calls
+it; `Binding.Owner` is the same method under a name that cannot be mistaken
+for `Scoped`. Nothing else a caller can see changes.
+
+### Removed
+
+- `Binding.Scope`, deprecated in 0.21.0: use `Binding.Owner`.
 
 ### Testing
 

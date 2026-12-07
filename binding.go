@@ -872,8 +872,3 @@ func (b Binding[T]) hook(what string, f func(context.Context, T) error, at strin
 // Owner returns the scope the binding was registered through, for code that
 // adds hooks needing it, such as a worker waiting on Ready.
 func (b Binding[T]) Owner() *Scope { return b.s }
-
-// Scope returns the scope the binding was registered through.
-//
-// Deprecated: Use Owner, which cannot be mistaken for Scoped.
-func (b Binding[T]) Scope() *Scope { return b.s }
