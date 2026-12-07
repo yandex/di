@@ -164,18 +164,33 @@ func (o *once) settle(st *state, err error) {
 // wait blocks until the owning run has finished and reports its error, or
 // reports false if ctx expires first. Only a caller whose claim returned
 // false may wait: an unclaimed phase has no channel.
-func (o *once) wait(st *state, ctx context.Context) (finished bool, err error) {
+func (o *once) wait(st *state, ctx context.Context) (bool, error) {
 	st.mu.Lock()
 	done := o.done
 	st.mu.Unlock()
-	select {
-	case <-done:
-	case <-ctx.Done():
+	if !finished(ctx, done) {
 		return false, nil
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return true, o.err
+}
+
+// finished waits for done or ctx and reports whether done was closed. A step
+// that has finished wins over a ctx that has expired too, which select alone
+// would pick between at random.
+func finished(ctx context.Context, done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 // hookKey marks a context as belonging to a lifecycle hook.
@@ -197,17 +212,26 @@ func hookOwner(ctx context.Context) *state {
 // callHook runs a lifecycle hook and reports a panic as its error. A panic
 // that escaped a hook would leave stopOnce claimed and never settled: every
 // later Stop would wait for ever, and nothing behind it would be released.
-func callHook(hook func(context.Context, any) error, ctx context.Context, v any) (err error) {
+func callHook(ctx context.Context, hook func(context.Context, any) error, v any) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			if a, ok := rec.(abort); ok {
 				err = a.err // a nested resolution failed; report that cause
 			} else {
-				err = fmt.Errorf("panic: %v", rec)
+				err = panicError(rec)
 			}
 		}
 	}()
 	return hook(ctx, v)
+}
+
+// panicError reports a recovered panic as an error, keeping the chain of one
+// that carried an error, as Get's does at top level.
+func panicError(rec any) error {
+	if err, ok := rec.(error); ok {
+		return fmt.Errorf("panic: %w", err)
+	}
+	return fmt.Errorf("panic: %v", rec)
 }
 
 // start runs OnStart and launches the worker. The worker's context is
@@ -217,7 +241,7 @@ func (in *instance) start(ctx context.Context, owner *state) error {
 	b := in.b
 	if b.onStart != nil {
 		t0 := time.Now()
-		err := callHook(b.onStart, inHook(ctx, owner), in.value)
+		err := callHook(inHook(ctx, owner), b.onStart, in.value)
 		owner.report(EventStart, b, t0, err)
 		if err != nil {
 			return err
@@ -231,7 +255,7 @@ func (in *instance) start(ctx context.Context, owner *state) error {
 			defer close(in.runDone)
 			// Through callHook, so a panicking worker is a failed worker
 			// rather than a crash with no OnStop and no event.
-			err := callHook(b.worker, hctx, in.value)
+			err := callHook(hctx, b.worker, in.value)
 			if err == nil {
 				return
 			}
@@ -248,9 +272,9 @@ func (in *instance) start(ctx context.Context, owner *state) error {
 	return nil
 }
 
-// claim takes the start step for this goroutine, or reports that another one
-// has it, the instance is past starting, or the scope has stopped.
-func (in *instance) claim(owner *state) bool {
+// claimStart takes the start step for this goroutine, or reports that another
+// one has it, the instance is past starting, or the scope has stopped.
+func (in *instance) claimStart(owner *state) bool {
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
 	if in.ph != phaseBuilt || owner.isStopped() {
@@ -273,8 +297,9 @@ func (in *instance) startClaimed(ctx context.Context, owner *state) error {
 		in.ph = phaseStarted
 	} else {
 		in.ph = phaseFailed
+		err = fmt.Errorf("di: starting %s (provided at %s): %w", in.b.key, in.b.where(), err)
 		if in.err == nil {
-			in.err = fmt.Errorf("di: starting %s (provided at %s): %w", in.b.key, in.b.where(), err)
+			in.err = err
 		}
 	}
 	in.refresh()
@@ -322,9 +347,7 @@ func (in *instance) stopIfNeeded(ctx context.Context, owner *state) error {
 			return in.stop(ctx, owner)
 		}
 		owner.mu.Unlock()
-		select {
-		case <-step:
-		case <-ctx.Done():
+		if !finished(ctx, step) {
 			go func() { _ = in.stopIfNeeded(context.WithoutCancel(ctx), owner) }()
 			return fmt.Errorf("di: stopping %s: %s did not return: %w", in.b.key, what, ctx.Err())
 		}
@@ -364,22 +387,18 @@ func (in *instance) drainIfNeeded(ctx context.Context, owner *state) (bool, erro
 		if in.dr == draining {
 			done := waitOn(&in.drainedCh)
 			owner.mu.Unlock()
-			select {
-			case <-done:
-				return true, nil
-			case <-ctx.Done():
+			if !finished(ctx, done) {
 				return true, fmt.Errorf("di: draining %s: another Stop did not finish OnDrain: %w", b.key, ctx.Err())
 			}
+			return true, nil
 		}
 		if in.ph == phaseStarting {
 			starting := waitOn(&in.startingCh)
 			owner.mu.Unlock()
-			select {
-			case <-starting:
-				continue
-			case <-ctx.Done():
+			if !finished(ctx, starting) {
 				return false, fmt.Errorf("di: draining %s: OnStart did not return: %w", b.key, ctx.Err())
 			}
+			continue
 		}
 		if !owner.isStopped() && in.ph == phaseBuilt && paired {
 			// Built and waiting for its start step, so whether it will owe a
@@ -403,7 +422,7 @@ func (in *instance) drainIfNeeded(ctx context.Context, owner *state) (bool, erro
 	}
 
 	t0 := time.Now()
-	err := callHook(b.onDrain, inHook(ctx, owner), in.value)
+	err := callHook(inHook(ctx, owner), b.onDrain, in.value)
 	owner.report(EventDrain, b, t0, err)
 
 	owner.mu.Lock()
@@ -428,9 +447,7 @@ func (in *instance) stop(ctx context.Context, owner *state) error {
 	t0 := time.Now()
 	if in.cancel != nil {
 		in.cancel()
-		select {
-		case <-in.runDone:
-		case <-ctx.Done():
+		if !finished(ctx, in.runDone) {
 			err := fmt.Errorf("di: stopping %s: worker did not return: %w", b.key, ctx.Err())
 			if b.onStop == nil {
 				owner.report(EventStop, b, t0, err)
@@ -452,7 +469,7 @@ func (in *instance) stop(ctx context.Context, owner *state) error {
 func (in *instance) release(ctx context.Context, owner *state, t0 time.Time, missed error) error {
 	errs := []error{missed, in.runErr}
 	if in.b.onStop != nil {
-		if err := callHook(in.b.onStop, inHook(ctx, owner), in.value); err != nil {
+		if err := callHook(inHook(ctx, owner), in.b.onStop, in.value); err != nil {
 			errs = append(errs, fmt.Errorf("di: stopping %s: %w", in.b.key, err))
 		}
 	}
@@ -546,7 +563,6 @@ func (s *Scope) start(ctx, phase context.Context, rollback func() error) (err er
 			continue // the scope sealed and stopped first; claimNext now says so
 		}
 		if err := in.startClaimed(phase, owner); err != nil {
-			err = fmt.Errorf("di: starting %s: %w", in.b.key, err)
 			return errors.Join(err, rollback())
 		}
 	}
@@ -613,8 +629,9 @@ func (st *state) claimNext() (*instance, *state) {
 }
 
 // Context returns the context passed to Start (or Run) on this scope or the
-// nearest started ancestor, so constructors can dial with a deadline. Before
-// Start it returns context.Background().
+// nearest started ancestor, for constructors to dial and query with: it is
+// cancelled when that call's context is, and carries its values. Before Start
+// it returns context.Background().
 func (s *Scope) Context() context.Context {
 	if ctx, _ := s.st.runContext(); ctx != nil {
 		return ctx
@@ -659,9 +676,11 @@ func (s *Scope) Ready() <-chan struct{} {
 // scope still resolves, so work in flight can finish; a service or child scope
 // that phase brings into being is drained too. Then the scope is marked
 // stopped and its child scopes are stopped. Then OnStop hooks run in reverse
-// build order. A service is stopped only if it started, or if it declares no
-// OnStart, in which case OnStop is a plain destructor. Every failure is
-// reported.
+// build order. A service is stopped if it started, or if it has no start step
+// to pair with: it declares no OnStart, or Start was never called on its scope
+// or an ancestor, as under [Test]. OnStop is then a plain destructor. A
+// service whose start step failed, or that was built but not yet started, is
+// not stopped. Every failure is reported.
 //
 // Stop is synchronous: it waits out a start step, a drain hook or a worker
 // another goroutine is still running, so when it returns the teardown has
@@ -674,7 +693,7 @@ func (s *Scope) Ready() <-chan struct{} {
 // down and the others wait for it and report its result, bounded by their own
 // context. Because Stop waits, a hook must not call Stop on its own scope or
 // an ancestor; a hook that passes on its own context gets an error saying so.
-// Call Shutdown, which never blocks.
+// Call Shutdown, which does not wait for the stop.
 func (s *Scope) Stop(ctx context.Context) error {
 	if h := hookOwner(ctx); h != nil && h.descendsFrom(s.st) {
 		return fmt.Errorf("di: a lifecycle hook of scope %s called Stop on scope %s, which it is inside: call Shutdown instead", h.name, s.st.name)
@@ -711,7 +730,7 @@ func (s *Scope) teardown(ctx context.Context) error {
 	// The scope serves nothing from here on, so its wrappers stop guarding
 	// what they wrap. Outside the mutex: the binding may be an ancestor's.
 	for _, w := range wrappers {
-		w.inner.unwrap(w)
+		w.inner.dropWrapper(w)
 	}
 
 	for _, c := range children {
@@ -737,13 +756,10 @@ func (s *Scope) teardown(ctx context.Context) error {
 func (s *Scope) drain(ctx context.Context) error {
 	g0 := s.st.drainGen.Load()
 	var r *drainRun
-	newRun := func() *drainRun {
-		return &drainRun{root: &drainScope{st: s.st, ours: true}}
-	}
 	claimed := s.st.drainOnce.claim(s.st, nil)
 	var err error
 	if claimed {
-		r = newRun()
+		r = &drainRun{root: &drainScope{st: s.st}}
 		err = r.sweepAll(ctx)
 	} else {
 		// The owner settles the phase with what this scope's own hooks
@@ -759,7 +775,7 @@ func (s *Scope) drain(ctx context.Context) error {
 	for !s.st.seal(ctx, g0) {
 		g0 = s.st.drainGen.Load()
 		if r == nil {
-			r = newRun()
+			r = &drainRun{root: &drainScope{st: s.st}}
 		}
 		err = errors.Join(err, r.sweepAll(ctx))
 	}
@@ -847,7 +863,7 @@ type drainRun struct {
 
 type drainScope struct {
 	st      *state
-	ours    bool // this run claimed the phase; otherwise another Stop owns it
+	ours    bool // for a descendant: this run claimed its phase; otherwise another Stop owns it
 	settled bool // its phase has ended; for a descendant, when its own sweep does
 }
 

@@ -14,6 +14,8 @@ package di_test
 // (fx review) is the comparison with uber/fx, checked against 3728d76.
 // (readability review) is the readability and complexity review, checked
 // against 1c4c0b2.
+// (pre-1.0 review) is the whole-library review before 1.0, checked against
+// 73e9037.
 // An untagged test comes from the first of those passes, or from the
 // generators, which its own comment says. Several fail by hanging rather than
 // by reporting, which is why each bounds its own wait instead of relying on

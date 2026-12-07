@@ -73,7 +73,8 @@ What the diagram does not say:
   registrations, which is when a bad one is rejected (see
   [One key, one live value](#one-key-one-live-value-per-scope)). The first
   scope that has the key wins, so a child shadows its parent. `All` collects
-  group members from every scope on the way.
+  group members from every scope on the way, outermost first and each
+  scope's in registration order.
 - **The instance is per holder.** A singleton has one instance on the
   registration. A `Scoped` registration has a map on each scope, from
   registration to instance, and step 6 reads that map.
@@ -149,9 +150,9 @@ one way of getting two live values for a key:
 |---|---|---|
 | collision | a second registration of a key without `Override()` | last-wins let one module rewire another silently |
 | `used` | replacing or wrapping a key that has served a value | callers already hold the old value |
-| `resolving` | replacing a key while a resolution of it is in flight | the nested build would get the new value, the caller the old; a freeze claims it before reading `used`, and a resolution that finds it claimed waits and looks again |
+| `resolving` | replacing a key while a resolution of it is in flight | the nested build would get the new value, the caller the old; a freeze locks it out before reading `used`, and a resolution that finds it locked out waits and looks again |
 | `served` | registering a key this scope already handed down from an ancestor | the scope would have given out two values for one key |
-| `wrappers` | overriding a registration a wrapper in a live scope composes over | the wrapper would serve a value built from a registration nothing else can reach; a stopped scope's wrappers no longer count |
+| `wraps` | overriding a chain when a wrapper in a live scope composes over any link of it | the wrapper would serve a value built from a registration nothing else can reach; a stopped scope's wrappers no longer count, and one registered under a stopped scope never did |
 
 Two things are not guarded. A child shadows its parent's key without
 `Override()`, because that is a different registry. And `Override()` with
@@ -333,8 +334,10 @@ Run(ctx) ── Start(timeout) ──► running ──┬── SIGINT / SIGTER
                                          └── a worker returned ─┘         and every stop error
 ```
 
-Both of `Run`'s phases are bounded, and the two bounds mean different things.
-`StopTimeout` bounds how long `Stop` *waits*, never whether a release is owed.
+Both of `Run`'s phases are bounded, and the two bounds mean different things;
+a bound of zero or less takes either off. `StopTimeout` bounds how long `Stop`
+*waits*, never whether a release is owed, and a step that has finished is
+never reported as outstanding because the deadline passed too.
 `StartTimeout` expires the context the start hooks get and ends the start
 between steps, so the start fails and rolls back; it bounds that phase and
 nothing else, since a constructor reads the scope's own context and a worker's
@@ -343,9 +346,11 @@ service resolved from inside a start hook is started by `startIfRunning` on
 the scope's context, within that hook, so a hook that waits on one is not
 bounded. A cancelled context is not a deadline: it is how
 `Run` is asked to exit, and the start finishes first — as it does for a signal
-during a slow start — so that the rollback has everything to undo.
+during a slow start — so that the rollback has everything to undo. A second
+signal cancels the phase's context, during the start as during the stop, so a
+hook that honours its context cannot hold the process.
 
-`Shutdown(cause)` never blocks, may be called from any goroutine, and
+`Shutdown(cause)` does not wait for the stop, may be called from any goroutine, and
 propagates to ancestor scopes, so a service in a child can stop the
 application. The first cause wins. A worker is started in its own goroutine
 as part of the start step, its context is cancelled by `Stop`, and `Stop`
@@ -386,17 +391,19 @@ never left half done.
 - **Edges, while constructors run.** Each resolution appends the instance it
   produced to the asking instance's dependency list. `Explain` and `Graph`
   draw it; nothing in the build, start or stop machinery reads it.
-- **Declared parameters, at registration.** A `Wire` constructor reports its
-  parameter types, so `Validate` can walk the graph before anything is built
-  and `Explain` can draw a service that does not exist yet. Two parameters
-  cannot be read off a type alone — a group and one that may go unprovided —
-  so `Needs` says which they are, matching `di.AllOf[T]()` to a `[]T` (a
-  variadic `...T` is one) and `di.Optional[T]()` to a `T`. They fill exactly as `All` and `Maybe` do; what
+- **Declared parameters, at registration.** A `Wire` constructor or a `Wrap`
+  wrapper reports its parameter types, so `Validate` can walk the graph
+  before anything is built and `Explain` can draw a service that does not
+  exist yet. Two parameters cannot be read off a type alone — a group and
+  one that may go unprovided — so `Needs` says which they are, matching
+  `di.AllOf[T]()` to a `[]T` (a variadic `...T` is one) and `di.Optional[T]()` to a `T`. They fill exactly as `All` and `Maybe` do; what
   the marker buys is that the parameter stays in the declared graph, where a
   closure calling `All` or `Maybe` takes the whole constructor out of it.
 - **Events, as things happen.** Observers see a `build`, `start`, `drain` and
   `stop` event per instance, with site, duration and error, and a `shutdown`
-  event with its cause.
+  event with its cause. An observer runs inside the step it reports, so it
+  must not resolve from the container; a panic in one is dropped, since the
+  step has already happened.
 - **The module a registration came from.** `Use` labels each registration
   with its module. Error messages name it when two modules collide, and
   `Modules` groups by it. It is derived from the declarations above, so there
@@ -412,10 +419,17 @@ provides it, so what *it* needs is still checked.
 that registered it. A `Scoped` registration is checked as the calling scope
 would resolve it, and what that scope does not provide is owed rather than an
 error, because a descendant may provide it; `di.Provided[T]()` stubs say what
-that descendant holds, and with them anything unmet is an error. A singleton
-that would build a `Scoped` service in its own scope, where that service's
-dependencies are not, is an error whatever a descendant holds, because a
-singleton never builds in a descendant.
+that descendant holds, and with them anything unmet is an error. Calling
+`Validate` from the descendant itself discharges what it provides, but what
+it does not provide is still owed: only stubs make it an error. A `Scoped`
+registration the calling scope shadows is not checked from there, since that
+scope never builds it. A singleton that would build a `Scoped` service in its
+own scope, where that service's dependencies are not, is an error whatever a
+descendant holds, because a singleton never builds in a descendant.
+
+A cycle is one per set of members, each a registration in the scope it would
+be built in, so the same keys cycling in two scopes are two errors, each
+naming its members' scopes and sites.
 
 ## Design notes
 
@@ -434,12 +448,12 @@ returns only a service whose `OnStart` has finished. Three re-entrancy limits:
 in a goroutine a constructor started, use `Resolve` rather than `Get`; an
 `OnStart` hook must not resolve a service that depends on the one being
 started; and no hook may call `Stop` on its own scope or an ancestor. Each
-would be a wait on itself. `Shutdown` never blocks.
+would be a wait on itself. `Shutdown` does not wait for the stop.
 
 **Closures are unchecked.** A `Provide` closure's dependencies are known only
 once it runs, so a missing dependency of a lazy closure surfaces on first
 resolution, or at `Start` if the service is eager. `Validate` checks what
-`Wire` declares and lists the closures as unchecked
+`Wire` and `Wrap` declare and lists the closures as unchecked
 ([#3](https://github.com/yandex/di/issues/3)).
 
 ## Where this lives in the source

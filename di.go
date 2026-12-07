@@ -95,14 +95,20 @@
 // service whose start step has finished. A cycle is reported as [ErrCycle]
 // even when the two halves are being built concurrently.
 //
-// Three re-entrancy limits apply. A goroutine started by a constructor must
-// use [Scope.Resolve] rather than [Scope.Get], because Get reports failure by
-// panicking and that panic cannot unwind to the enclosing call from another
-// goroutine. An [Binding.OnStart] hook must not resolve a service that
-// depends on the one being started: the hook already holds the value, and
-// waiting for itself cannot make progress. And no hook may call [Scope.Stop]
-// on its own scope or an ancestor, because Stop waits for the very step the
-// hook is running; call [Scope.Shutdown], which never blocks.
+// Five re-entrancy limits apply. A constructor resolves through the Scope it
+// is handed, never one it captured: a resolution through a captured Scope is a
+// new top-level one, so nothing records the dependency, a cycle through it
+// waits for ever instead of being reported, and Get panics as it does at top
+// level. A goroutine started by a constructor must use [Scope.Resolve] rather
+// than [Scope.Get], because Get reports failure by panicking and that panic
+// cannot unwind to the enclosing call from another goroutine. A
+// [Binding.OnStart] hook must not resolve a service that depends on the one
+// being started: the hook already holds the value, and waiting for itself
+// cannot make progress. And no hook may call [Scope.Stop] on its own scope or
+// an ancestor, because Stop waits for the very step the hook is running; call
+// [Scope.Shutdown], which does not wait for the stop. Last, an observer must
+// not resolve from the container: it runs inside the step it reports, which
+// may be part of the very build the resolution would wait on.
 package di
 
 import (
@@ -147,10 +153,18 @@ func typeName(t reflect.Type) string {
 	return t.String()
 }
 
+// The wiring failures, which every error reporting one wraps, so errors.Is
+// tells them apart through the dependency path and registration site.
 var (
+	// ErrNotProvided: nothing in the scope or its ancestors serves a key a
+	// resolution needed.
 	ErrNotProvided = errors.New("not provided")
-	ErrCycle       = errors.New("dependency cycle")
-	ErrStopped     = errors.New("scope stopped")
+	// ErrCycle: a resolution needed a service that is being built on its own
+	// path, in this branch or in another that waits on it.
+	ErrCycle = errors.New("dependency cycle")
+	// ErrStopped: a resolution was made through a stopped scope, or the scope
+	// stopped while it waited.
+	ErrStopped = errors.New("scope stopped")
 )
 
 // EventKind classifies an Event.
@@ -167,18 +181,22 @@ const (
 // Event describes one lifecycle step. Observers receive it after the step
 // completes, with its duration and error if any.
 type Event struct {
-	Kind    EventKind
-	Service string // the service, e.g. "*github.com/acme/app.DB"; empty for shutdown
+	Kind    EventKind // which step
+	Service string    // the service, e.g. "*github.com/acme/app.DB"; empty for shutdown
+	// Name is the service as Go code spells it, with the package's name
+	// rather than its path: "*app.DB", or "*rand.Rand" for math/rand/v2.
+	// Empty for shutdown.
+	Name string
 	// Package is the import path of the type Service names, e.g.
 	// "github.com/acme/app", so an observer can shorten or group by it
 	// without parsing Service. It is empty for a shutdown, and for a key
 	// whose type is unnamed, since reflect already writes those short.
 	Package  string
-	Scope    string // name of the scope that owns the instance
-	Site     string // file:line of the registration; empty for shutdown
-	Module   string // the Module the service was registered from; empty when none
-	Duration time.Duration
-	Err      error
+	Scope    string        // name of the scope that owns the instance
+	Site     string        // file:line of the registration; empty for shutdown
+	Module   string        // the Module the service was registered from; empty when none
+	Duration time.Duration // how long the step took; zero for shutdown
+	Err      error         // why the step failed, or the cause given to Shutdown; nil on success
 }
 
 // Scope is a container. A Scope value handed to a constructor is a view over
@@ -209,8 +227,8 @@ func newState(name string, parent *state) *state {
 //
 // A child made inside a constructor carries that constructor's resolution
 // path, so a cycle through it is reported rather than deadlocking. The path
-// goes inert when the constructor returns (see resolver.done), so a child kept
-// for later, such as a request scope, resolves as an independent branch.
+// stops counting when the constructor returns, so a child kept for later, such
+// as a request scope, resolves as an independent branch.
 func (s *Scope) Child(name string) *Scope {
 	st := newState(name, s.st)
 	s.st.mu.Lock()
@@ -257,6 +275,11 @@ func moduleName(m Module) string {
 
 // Observe registers fn to receive lifecycle events from this scope and every
 // scope under it. Use it for logging and metrics.
+//
+// fn runs on the goroutine that ran the step, which waits for it, so it must
+// not resolve from the container: the step may be part of a build the
+// resolution would wait on. A panic in fn is recovered and dropped, since the
+// step it reports has already happened.
 func (s *Scope) Observe(fn func(Event)) {
 	s.st.mu.Lock()
 	defer s.st.mu.Unlock()
@@ -274,17 +297,24 @@ func (st *state) emit(ev Event) {
 	for ; st != nil; st = st.parent {
 		if p := st.observers.Load(); p != nil {
 			for _, fn := range *p {
-				fn(ev)
+				observe(fn, ev)
 			}
 		}
 	}
+}
+
+// observe calls fn with ev, dropping a panic: one escaping here would leave
+// the step that reported it unsettled.
+func observe(fn func(Event), ev Event) {
+	defer func() { _ = recover() }()
+	fn(ev)
 }
 
 // report emits the event for one lifecycle step of b, owned by this scope,
 // that began at t0 and ended with err.
 func (st *state) report(kind EventKind, b *binding, t0 time.Time, err error) {
 	st.emit(Event{
-		Kind: kind, Service: b.key.String(), Package: b.key.pkgPath(),
+		Kind: kind, Service: b.key.String(), Name: b.key.t.String(), Package: b.key.pkgPath(),
 		Scope: st.name, Site: b.site, Module: b.module,
 		Duration: time.Since(t0), Err: err,
 	})

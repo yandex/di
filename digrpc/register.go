@@ -20,13 +20,19 @@ import (
 //	digrpc.Register[*Users](srv, &pb.Users_ServiceDesc)
 //
 // H may also be the service interface itself, resolved from whatever serves
-// it. H is resolved after the server's interceptors have run, so what they
-// attach to the context is there for its constructors. A constructor that
-// returns a status error fails the call with that status; any other failure,
-// or a nil H, is codes.Internal, with a failed build reported to the scope's
-// observers. Interceptors see a nil Server in the call's info, since the
-// implementation does not exist yet when they run. Register panics when H
-// does not implement the service.
+// it. H is resolved after the server's interceptors have run, and the *Call
+// is pointed at the context the handler is called with first, so what they
+// attach to that context is there for its constructors (see the package doc
+// for when it is not). A constructor that returns a status error
+// fails the call with that status; any other failure, or a nil H, is
+// codes.Internal, with a failed build reported to the scope's observers.
+// Interceptors see no server, since the implementation does not exist yet
+// when they run: a nil Server in a unary call's info, and on a *grpc.Server a
+// nil srv in a stream's; another registrar is given a zero H, which it may
+// check and hand on. A zero H is nil when H is an interface, so a registrar
+// that inspects what it is given, as grpchan's HandlerMap does, needs H to
+// be the concrete type. Register panics when H does not implement the
+// service.
 func Register[H any](srv grpc.ServiceRegistrar, desc *grpc.ServiceDesc) {
 	t := reflect.TypeFor[H]()
 	iface := reflect.TypeOf(desc.HandlerType).Elem()
@@ -43,13 +49,17 @@ func Register[H any](srv grpc.ServiceRegistrar, desc *grpc.ServiceDesc) {
 		s.Handler = streaming[H](s.Handler)
 		wrapped.Streams[i] = s
 	}
-	srv.RegisterService(&wrapped, placeholder[H]())
+	srv.RegisterService(&wrapped, implementation[H](srv))
 }
 
-// placeholder is a value of H for RegisterService's implements check, or nil
-// for an interface H, which RegisterService accepts. It is never called:
-// every handler ignores the value it is given.
-func placeholder[H any]() any {
+// implementation is what Register gives srv as the service: nil for a
+// *grpc.Server, which documents nil as its own and hands it to stream
+// interceptors as srv, and otherwise a zero H, for a registrar that checks
+// the type itself. Every handler ignores it.
+func implementation[H any](srv grpc.ServiceRegistrar) any {
+	if _, ok := srv.(*grpc.Server); ok {
+		return nil
+	}
 	if t := reflect.TypeFor[H](); t.Kind() == reflect.Pointer {
 		return reflect.New(t.Elem()).Interface()
 	}
@@ -97,13 +107,15 @@ func streaming[H any](orig grpc.StreamHandler) grpc.StreamHandler {
 	}
 }
 
-// resolve is H from the call's scope, as a status error when it fails.
+// resolve is H from the call's scope, built from a *Call holding ctx, as a
+// status error when it fails.
 func resolve[H any](ctx context.Context) (H, error) {
 	var zero H
 	s, ok := di.FromContext(ctx)
 	if !ok {
 		return zero, status.Error(codes.Internal, "digrpc: no call scope on the context; is the Interceptor on this server?")
 	}
+	pointCall(ctx)
 	impl, err := s.Resolve[H]()
 	if err == nil {
 		if isNil(impl) {

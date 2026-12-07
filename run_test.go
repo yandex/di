@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -311,5 +312,31 @@ func TestRunDrainsHTTPServer(t *testing.T) {
 	}
 	if got := <-body; got != "done" {
 		t.Fatalf("request was cut short: %q", got)
+	}
+}
+
+// StopTimeout(0) takes the bound off, as StartTimeout(0) does, rather than
+// stopping with a context that has already expired, which would report every
+// worker as outstanding and return before any OnStop ran. (pre-1.0 review)
+func TestStopTimeoutZeroIsUnbounded(t *testing.T) {
+	var stopped atomic.Bool
+	s := di.New()
+	s.Value(&DB{}).Eager().
+		Go(func(ctx context.Context, _ *DB) error { <-ctx.Done(); return nil }).
+		OnStop(func(context.Context, *DB) error { time.Sleep(time.Millisecond); stopped.Store(true); return nil })
+	done := make(chan error, 1)
+	go func() { done <- s.Run(t.Context(), di.StopTimeout(0)) }()
+	<-s.Ready()
+	s.Shutdown(nil)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !stopped.Load() {
+			t.Fatal("Run returned before OnStop ran")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
 	}
 }

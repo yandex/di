@@ -250,14 +250,14 @@ lets `lookup`, `All` and the renderers read without the mutex.
 two.** A second registration of a key in one scope needs `override`, or it is a
 collision rejected naming both sites; an `override` with nothing in *this* scope
 to override is rejected too (a child shadows a parent without the marker). Then
-`used`, `resolving` and live `wrappers` — one embedded `guard` with one
-`against` check returning the end of the rejection sentence — and `served`,
+`used`, `resolving` and live `wraps` — one embedded `guard`, read by
+`binding.against`, which returns the end of the rejection sentence — and `served`,
 which stays on the scope because it is a fact about the scope that handed the
 key down. The nothing-to-override check is same-scope only: no two state mutexes
 are ever ordered against each other. `used` and `resolving` are read without a
 lock against a resolution that writes them without one, so their order is the
-guard: a freeze `claim`s `resolving` (0 to `replacing`) before `against` reads
-`used`, a resolution `hold`s (`resolving.Add(1)`) and then, for a binding found
+guard: a freeze locks `resolving` out (`lockOut`, 0 to `replacing`) before
+`against` reads `used`, a resolution `hold`s (`resolving.Add(1)`) and then, for a binding found
 by key, checks it still serves the key, and it stores `used` before counting
 itself out. Whichever side comes second sees the first; a resolution that loses
 waits on the owner's mutex, which the freeze holds, and looks the key up again
@@ -295,11 +295,13 @@ registration. Eagerness belongs to the *key* — it means the service exists by
 the time `Start` returns, so an `Override()` inherits it. `deriveEager` is the
 single place that decides it, and validates in the same loop.
 
-**One hook per step, rejected at the builder method.** `binding.once` is the
-one exception to `validate`'s rule that rejections wait for freeze: the field
-is written in the setter, so by freeze there is nothing left to compare. It
-names the second call with `callsite(1)` — one more frame count to keep right,
-pinned by `TestSecondHookNamesTheSecondCall`.
+**One hook per step, rejected at the builder method.** `binding.rejectSecond`
+is the one exception to `validate`'s rule that rejections wait for freeze: the
+field is written in the setter, so by freeze there is nothing left to compare.
+It names the second call with `callsite(1)` — one more frame count to keep
+right, pinned by `TestSecondHookNamesTheSecondCall`. A nil hook is rejected
+there too, by `Binding.hook`, as a nil constructor is by `Provide` and
+`function`.
 
 **A module is a label on the handle, not a scope.** `Use` calls each `Module`
 through a `Scope` view carrying the function's name; `register` stamps it on the
@@ -329,8 +331,10 @@ group is empty, as `All` returns). `Maybe`/`All` are the generic wrappers over
 those two; `arguments` is the only other caller. `Needs` matches a `Need` to a
 parameter **by type** — `Optional[T]` to a `T`, `AllOf[T]` to a `[]T` — so
 parameter order stays the constructor's business, and it rejects a `Need` that
-matches nothing, a parameter described twice, and `Needs` on a binding with no
-`wants` at all. A result merely assignable to `T` is accepted. Every
+matches nothing, a parameter described twice, and `Needs` on a binding `Wire`
+or `Wrap` did not register. `binding.declares`, set by those two, is the one
+test for a declared binding, rather than whether `wants` is nil. A result
+merely assignable to `T` is accepted. Every
 registration method calls `register` directly, because `callsite` skips the two
 frames `register` tells it to — `TestRegistrationSiteNamesTheCaller` guards that
 count.
@@ -341,7 +345,11 @@ declared node is a binding *and* holder, as `Validate`'s `step` is, so a
 `Scoped` binding reached under two holders is drawn under both, and its
 "see above" names the holder (`seeAbove`).
 `declaredBy` reads only committed registrations (`peek`), so a root `Explain`
-cannot reject a child's pending batch. `Graph` lists built instances only.
+cannot reject a child's pending batch. A `Scoped` declarer is placed in the
+Explain scope when that scope resolves it, and in its own scope otherwise;
+`except` drops an instance only in its own holder, and `reaches` checks the
+declarer's parameters from that scope. A node is one line: `phaseWord` joins
+an error's lines (`oneLine`). `Graph` lists built instances only.
 `Modules` groups live bindings by `binding.module` into a `modulesReport`,
 resolving each binding's `wants` from its holder, and names keys by
 `reflect.Type.String()` (`*rand.Rand`, never the import path's last element)
@@ -361,14 +369,16 @@ instance, which is fx's module-scoped `Decorate` with no new mechanism.
 `freeze` exempts a wrapper from the collision rule, applies the
 used/resolving/served guards as to an override, sets `scoped` from the inner
 there (the inner's own `Scoped()` may come later in the batch), and rejects an
-`Override` of a binding that still has `wrappers`. `wrappers` is a set, because
-sibling scopes wrap one parent registration independently; `teardown` removes
-the scope's own after storing `stopped`. A rejected batch keeps its wrappers on
-purpose. A committed `Override` retires every link of the chain registered in
-that scope down to the first wrapping an ancestor; a retired link releases its
-mark only once nothing live wraps it (`release`), and `unwrap` carries that down
-the chain. The set and `retired` are one immutable `wrapSet` behind an atomic
-pointer, replaced by CAS. A `Wrap` racing an `Override` of what it wraps is
+`Override` while any link it would replace — the chain registered in that
+scope, down to the first link wrapping an ancestor — has a wrapper outside
+that chain (`against` walks it; one rule however many links stand between).
+`wraps` is a set, because sibling scopes wrap one parent registration
+independently; `teardown` removes the scope's own after storing `stopped`, and
+`register` drops the mark of a `Wrap` queued under a stopped scope or
+ancestor, which nothing would tear down. A rejected batch keeps its wrappers
+on purpose. A committed `Override` drops the marks of the chain it replaced
+(`releaseReplaced`); the check above means nothing live composes over it. The
+set is an immutable slice behind an atomic pointer, replaced by CAS. A `Wrap` racing an `Override` of what it wraps is
 settled in `register`: the mark on the target is made in the owner's critical
 section, which a freeze holds from its claim to its commit, after checking
 there (`markAbove`) that the target still serves the key through the
@@ -399,7 +409,13 @@ what is missing is `Owed` rather than an error, unless `Provided` stubs say the
 scope is a leaf; `cyclesOnly` for a singleton reached from anything else, since
 its own turn reports what it misses. A stub is honoured on the `lenient` path
 only. A `Scoped` dependency is walked in the caller's mode under the same
-holder. Cycles are reported once, keyed by their members.
+holder. A cycle is reported once per set of members, each a (binding, holder)
+`step`, so the same keys cycling in two scopes are two errors, each naming its
+members' scopes and sites (`where()`), as every line does. A `Scoped`
+registration the validating scope shadows is skipped (`state.resolves`): its
+key resolves there to the scope's own, so it is never built there. What a
+wrapper there wraps, and every group member, is still walked. `frozenChain` is
+the freeze `Validate` and `Modules` share.
 
 **A key is served to a whole route.** `binding.used` protects the owner;
 `served` marks every scope between the resolver and that owner, so a scope in
@@ -475,7 +491,9 @@ of that predicate, shared by the drain and stop steps.
   nothing beyond `context.Canceled` (`onlyCancellation` walks the error tree;
   `errors.Is` matched `errors.Join(ctx.Err(), failure)` and dropped the failure
   with it, #35). Letting a panic escape `Stop` leaves `stopOnce` claimed and
-  never settled — a hang for every later `Stop`.
+  never settled — a hang for every later `Stop`. Observers are user code
+  too: `emit` calls each through `observe`, which drops a panic, since the
+  step it reports has happened and has state to settle after the call.
 - Nothing in the teardown path may run a user hook against a value another hook
   still holds: `OnStop` after `OnDrain`, `OnStop` after a `Go` worker (deferred
   to `release` when `ctx` expires), and a parent's hooks after a
@@ -594,9 +612,11 @@ above exists to prevent. Mutation-test an exemption before believing it.
 scheduling points and a seed picks who goes next, so `TestMachineScheduled`
 replays one sequence under many orderings with every oracle live. It explores
 rather than verifies. `TestMachineConcurrentShapes` builds op sequences directly,
-since a byte seed must survive four modulos to reach one interleaving; its three
-shapes are what the coverage gap said no random sequence reached. Delete either
-deferred release in `lifecycle.go` and C9 fails.
+since a byte seed must survive four modulos to reach one interleaving; its
+shapes are what the coverage gap said no random sequence reached, the last one
+the build `publish` undoes, which random sequences reached one run in six and
+the generator floor felt. Delete either deferred release in `lifecycle.go` and
+C9 fails.
 
 `FuzzMachine` and `FuzzMachineConcurrent` run the same invariants under
 coverage-guided search; the corpus in `testdata/fuzz/` is committed and CI runs
@@ -664,7 +684,12 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   method name is not the Go one, so no lookup by name); a stream wrapper
   resolves `H` and passes it to the generated handler unchanged, since stream
   interceptors run outside it. `H` is
-  therefore built after every interceptor, the info's `Server` is nil, and a
+  therefore built after every interceptor, from a `*Call` the call scope
+  builds with a zero-parameter `Wire` over a slot (`nextCall`) that `resolve`
+  points at the handler's context first (`pointCall`). The info's `Server` is
+  nil, and so is a stream interceptor's `srv` on a `*grpc.Server`, which is
+  given a nil implementation; another `ServiceRegistrar` gets a zero `H`,
+  since grpchan's `HandlerMap` checks the type itself (`implementation`). A
   constructor's status is taken from inside the build error with
   `errors.AsType` so the client never sees the registration site. That rests
   on `grpc.MethodHandler` being the public contract it is documented as.
@@ -676,9 +701,22 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   does that first on every path a test can reach, but an instance built into
   a scope whose drain phase already ended is cancelled undrained, and `Serve`
   ignores its context.
+- **A request or call scope builds its `*http.Request` or `*Call` from a
+  slot, not a `Value`.** The middleware or interceptor fills the slot and puts
+  it on the context; `Handle` and `Register` point it at the request or
+  context they serve before resolving, so middleware between the adapter and
+  the handler is visible to constructors. It is a zero-parameter `Wire` over
+  the slot's `Load`, so the key stays declared and `Validate` in that scope
+  lists nothing unchecked. A key serves one value per scope, so a request or
+  call resolved before the point keeps the earlier one, and `di.FromContext`
+  users never get pointed; the adapters' package docs say so
+  (`TestHandleKeepsARequestResolvedBeforeIt`,
+  `TestRegisterKeepsACallResolvedBeforeIt`). The two adapters are one pattern
+  here too.
 - **`dihttp.Serve` takes every hook of the binding it is given**, so a user
-  adds none; it reaches `Ready` through `Binding.Scope`. It is generic over
-  the key, `S ~*http.Server`, because a key names one value per scope and a
+  adds none; it reaches `Ready` through `Binding.Owner` (`digrpc.Serve`
+  still calls the deprecated `Binding.Scope`, which is all its required di
+  has). It is generic over the key, `S ~*http.Server`, because a key names one value per scope and a
   second server needs a type of its own; the hooks convert back, and a
   constructor returning `*http.Server` serves such a key since `Wire`
   accepts an assignable result. `digrpc.Serve` is the same over
@@ -693,12 +731,12 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
 - **`dislog/` is the slog bridge for `Observe`** and imports nothing but
   `log/slog` and the library. `dislog.New` returns the `func(di.Event)` that
   `Observe` takes, not a `slog.Handler`. Failed steps log at Error with the site
-  attached; successful steps at Info, or wherever `Level` puts them. It shortens
-  a service name by composing `Event.Service` with `Event.Package`, which exists
-  because there is no correct way to parse a qualified type name back apart
-  (`path.Base` drops a pointer's `*` and cuts a generic name at the wrong dot).
-  `key.pkgPath` walks through pointers, mirroring `typeName`; the two must keep
-  agreeing.
+  attached; successful steps at Info, or wherever `Level` puts them. It logs
+  `Event.Name`, reflect's own spelling of the type, beside `Event.Package`:
+  there is no correct way to parse a qualified type name back apart, and the
+  last element of an import path is not the package's name (`math/rand/v2`,
+  `gopkg.in/yaml.v3`). `key.pkgPath` walks through pointers, mirroring
+  `typeName`; the two must keep agreeing.
 - **`benchmarks/` is where `samber/do` and `go.uber.org/dig` are dependencies.**
   Two of the three comparisons are like-for-like and one is not: dig has no typed
   accessor, so its warm number is `Invoke` reflecting on every call. Do not quote
@@ -735,7 +773,9 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   produced a false failure report.
 - **A teardown finishes after `Stop` returns only when `Stop`'s context expired**
   (waiting for a worker, a start step or a drain hook), plus the one undoing a
-  build that completed after the scope stopped. The deadline bounds how long
+  build that completed after the scope stopped (`undo`: on the resolving
+  goroutine within `Stop`'s context, on its own once that has ended). The
+  deadline bounds how long
   `Stop` waits, never whether the release is owed; the handoff goroutine
   re-enters `stopIfNeeded` with `context.WithoutCancel`, so it cannot recurse.
   Any ordering oracle must model these.

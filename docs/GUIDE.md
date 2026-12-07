@@ -145,7 +145,7 @@ everything under it resolves with `di.ErrStopped`.
 
 `Stop` is safe to call twice or concurrently: later calls wait for the first
 and report its result. So a hook must not call `Stop` on its own scope or an
-ancestor; it calls `Shutdown`, which never blocks.
+ancestor; it calls `Shutdown`, which does not wait for the stop.
 
 `OnStart` returns when the service is ready. A server binds its listener in
 the hook, so a busy port fails `Start`, and serves in a goroutine.
@@ -256,8 +256,9 @@ func main() {
 	app.Wire[*http.Server](func(h http.Handler) *http.Server { return &http.Server{Addr: ":8080", Handler: h} }).
 		Eager().
 		OnStart(func(ctx context.Context, srv *http.Server) (err error) {
-			// Bind synchronously so a busy port fails Start.
-			ln, err = net.Listen("tcp", srv.Addr)
+			// Bind synchronously so a busy port fails Start; ctx bounds the bind.
+			var lc net.ListenConfig
+			ln, err = lc.Listen(ctx, "tcp", srv.Addr)
 			if err == nil {
 				log.Println("listening on", ln.Addr())
 			}
@@ -379,6 +380,15 @@ that depend on the request are declared once, in the root, as `Scoped()`:
 app.Wire[*User](func(r *http.Request) *User { return &User{Name: r.Header.Get("X-User")} }).Scoped()
 ```
 
+The `*http.Request` such a constructor gets is the one `Handle` serves, not
+the one the middleware was given. Middleware between the two hands on
+copies — auth and tracing put values in a copy's context, and `ServeMux`
+writes path values into the copy it routes — so the scope builds its request
+when first asked, and `Handle` points it at its own request first. A key
+serves one value per scope, so a request something resolved there before
+`Handle` ran stays the one it was, and a handler that reaches the scope
+through `di.FromContext` gets the request the middleware was given.
+
 For a server the container does not build, `dihttp.NewMiddleware(app)`
 makes the middleware outside it and `di.FromContext` reaches the scope by
 hand:
@@ -397,8 +407,9 @@ Its `Interceptor` opens a scope per call holding a `*digrpc.Call`, the method
 and the incoming context, and `Module` provides it. `digrpc.Register[*Users](srv, &pb.Users_ServiceDesc)`
 serves a generated service with an implementation resolved from that scope,
 so the implementation is a service like a handler type under `dihttp.Handle`:
-`Scoped()` when it takes the call, built after the interceptors have run, and
-a constructor's status error is the call's. `digrpc.Serve(b, listen)` runs
+`Scoped()` when it takes the call, built after the interceptors have run
+from a `*digrpc.Call` holding the context the handler is called with, and a
+constructor's status error is the call's. `digrpc.Serve(b, listen)` runs
 the server as `dihttp.Serve` does, on the listener `listen` returns, with
 `GracefulStop` as the drain hook.
 
@@ -659,9 +670,11 @@ mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 })
 ```
 
-`All` builds members not built yet. Members keep their own lifetimes and
-hooks. A plain registration of the same type is neither shadowed by the
-group nor part of it.
+`All` builds members not built yet, and lists them outermost scope first,
+each scope's in registration order, so middleware registered in the root
+wraps before a request scope's. Members keep their own lifetimes and hooks.
+A plain registration of the same type is neither shadowed by the group nor
+part of it.
 
 A constructor takes the group as a plain slice, and `Needs` says which
 parameter it is:
@@ -1137,13 +1150,15 @@ di: *net/http.Request: not provided in scope root (needed by [*main.Mailer *main
 
 | Call | Returns |
 |---|---|
-| `s.Validate()` | A `Validation`. `Err()` joins `Errors`, the failures the declared graph proves. `Owed` lists what a `Scoped` binding needs that this scope does not provide, left to the scope that resolves it. `Unchecked` lists the `Provide` closures. |
+| `s.Validate()` | A `Validation`. `Err()` joins `Errors`, the failures the declared graph proves. `Owed` lists what a `Scoped` binding needs that this scope does not provide, left to the scope that resolves it. `Unchecked` lists the `Provide` closures. `Owed` and `Unchecked` are human-readable lines. |
 | `s.Validate(di.Provided[T]()...)` | The same check as the resolving scope would make it, told that it holds a `T`. With stubs nothing is owed: what neither the scope nor the stubs provide is an error. |
 
 A `Scoped` binding is checked as the calling scope would resolve it, so what
-that scope does not provide is owed rather than wrong. Call `Validate` from
-the scope that will provide it, or say what it holds with
-`di.Provided[T]()`.
+that scope does not provide is owed rather than wrong. Called from the scope
+that will provide it, `Validate` no longer owes what that scope holds, but
+what it does not hold is still owed: only `di.Provided[T]()` stubs turn the
+rest into errors. A `Scoped` binding the calling scope shadows is not checked
+from there, since that scope never builds it.
 
 ### Explain, Graph and Modules
 

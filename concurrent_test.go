@@ -458,6 +458,9 @@ func reg[T any](m *cmachine, s *di.Scope, o op, stop func(context.Context, any) 
 		m.owner.Store(any(v), name)
 		if m.tearing.Load() {
 			m.late.Store(any(v), true)
+			// Slow enough that a Stop of its scope can land mid-build, which
+			// is how the driver reaches the build publish has to undo.
+			time.Sleep(time.Millisecond)
 		}
 		if o.reg%6 != 4 {
 			m.owed.Store(any(v), name)
@@ -1030,6 +1033,18 @@ func TestMachineConcurrentShapes(t *testing.T) {
 			{kind: opResolve, scope: 0, key: 2},
 			{kind: opStart, scope: 0},
 			{kind: opStop, scope: 0, key: 0, eager: true},
+		},
+	}, {
+		// The root's drain hook builds a Scoped instance into a child as the
+		// child's own Stop, patient and impatient, lands mid-build: the build
+		// publish undoes.
+		name: "child stopped while the root's drain builds into it",
+		ops: []op{
+			{kind: opRegister, scope: 0, key: 0, reg: 5},
+			{kind: opResolve, scope: 0, key: 0},
+			{kind: opStop, scope: 1},
+			{kind: opStop, scope: 2, key: 0, eager: true},
+			{kind: opStop, scope: 0},
 		},
 	}}
 	for _, sh := range shapes {

@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.yandex/di"
 	"golang.yandex/di/dihttp"
@@ -166,5 +168,73 @@ func TestEventPackage(t *testing.T) {
 		if got[service] != pkgPath {
 			t.Errorf("%q: package %q, want %q", service, got[service], pkgPath)
 		}
+	}
+}
+
+// An observer is user code: one that panics on a stop event must not leave
+// the scope's Stop unsettled. (pre-1.0 review)
+func TestPanickingObserverDoesNotWedgeStop(t *testing.T) {
+	s := di.New()
+	s.Value(&DB{}).OnStop(func(context.Context, *DB) error { return nil })
+	s.Get[*DB]()
+	s.Observe(func(e di.Event) {
+		if e.Kind == di.EventStop {
+			panic("observer bug")
+		}
+	})
+	if err := s.Stop(t.Context()); err != nil {
+		t.Fatalf("first Stop: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.Stop(ctx); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+}
+
+// One that panics on a start event must not strand the start step.
+// (pre-1.0 review)
+func TestPanickingObserverDoesNotStrandAStart(t *testing.T) {
+	s := di.New()
+	s.Value(&DB{}).Eager().OnStart(func(context.Context, *DB) error { return nil })
+	s.Observe(func(e di.Event) {
+		if e.Kind == di.EventStart {
+			panic("observer bug")
+		}
+	})
+	if err := s.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+// One that panics on a build event must not leave a value served that is
+// never started or stopped. (pre-1.0 review)
+func TestPanickingObserverDoesNotCorruptABuild(t *testing.T) {
+	var starts, stops atomic.Int32
+	s := di.New()
+	s.Provide(func(*di.Scope) *DB { return &DB{} }).
+		OnStart(func(context.Context, *DB) error { starts.Add(1); return nil }).
+		OnStop(func(context.Context, *DB) error { stops.Add(1); return nil })
+	if err := s.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.Observe(func(e di.Event) {
+		if e.Kind == di.EventBuild {
+			panic("observer bug")
+		}
+	})
+	if _, err := s.Resolve[*DB](); err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if err := s.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if starts.Load() != 1 || stops.Load() != 1 {
+		t.Fatalf("starts %d, stops %d; want 1 and 1", starts.Load(), stops.Load())
 	}
 }

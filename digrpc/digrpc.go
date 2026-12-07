@@ -9,6 +9,20 @@
 // interceptor as a service; [New] makes one directly. [Serve] runs a
 // *grpc.Server the container builds for as long as its scope.
 //
+// The *Call a call's scope holds carries the context Register's handler is
+// called with. Interceptors given after the digrpc ones add to that context,
+// such as the caller's identity or a trace, so the scope builds its *Call when
+// it is first resolved, and Register points it at the handler's context
+// before resolving the service. A key serves one value per scope and a
+// resolved one cannot be replaced, which leaves two cases where the scope
+// holds an earlier context: a *Call already resolved there, by an interceptor
+// that resolves a call-scoped service, stays the one it was; and a service
+// registered the plain way, which reaches the scope through [di.FromContext],
+// gets the context the Interceptor was given. Register points at whatever
+// context its handler is called with, so a call served in-process on a
+// call's context, with no Interceptor of its own, moves that scope's *Call
+// too if nothing has resolved it yet.
+//
 // It is a separate module, so the library itself does not depend on grpc:
 //
 //	go get golang.yandex/di/digrpc
@@ -16,6 +30,7 @@ package digrpc
 
 import (
 	"context"
+	"sync/atomic"
 
 	"golang.yandex/di"
 	"google.golang.org/grpc"
@@ -28,16 +43,18 @@ import (
 type Call struct {
 	// Method is the full method name, "/package.Service/Method".
 	Method string
-	// Context is the handler's context, with the call's scope attached.
+	// Context is the handler's context, with the call's scope attached: the
+	// one Register's handler is called with, or the Interceptor's otherwise.
 	Context context.Context
 }
 
 // Interceptor gives every call its own child scope of the application scope:
 // a *Call is registered in it, the scope is attached to the handler's
-// context, and it is stopped and detached when the handler returns. Stop
-// failures reach the application scope's observers as EventStop with Err
-// set. Unary and Stream are the two grpc interceptor shapes; Options wraps
-// both as server options. Make one with New.
+// context, and it is stopped and detached when the handler returns. A hook
+// that fails as it stops reaches the application scope's observers as an
+// EventDrain or EventStop with Err set. Unary and Stream are the two grpc
+// interceptor shapes; Options wraps both as server options. Make one with
+// New.
 type Interceptor struct{ scope *di.Scope }
 
 // New makes an Interceptor whose call scopes are children of s.
@@ -74,7 +91,8 @@ func (i Interceptor) Stream(srv any, ss grpc.ServerStream, info *grpc.StreamServ
 }
 
 // Options returns Unary and Stream as server options. They chain, so other
-// interceptors can be given to the same server before or after them.
+// interceptors can be given to the same server before or after them; what
+// one given after adds to the context reaches the *Call Register builds from.
 func (i Interceptor) Options() []grpc.ServerOption {
 	return []grpc.ServerOption{grpc.ChainUnaryInterceptor(i.Unary), grpc.ChainStreamInterceptor(i.Stream)}
 }
@@ -82,10 +100,25 @@ func (i Interceptor) Options() []grpc.ServerOption {
 // open makes the call's scope and returns the context to hand the handler
 // and the function that stops the scope once it returns.
 func (i Interceptor) open(ctx context.Context, method string) (context.Context, func()) {
-	call := i.scope.Child("call")
-	ctx = di.WithScope(ctx, call)
-	call.Value(&Call{Method: method, Context: ctx})
-	return ctx, func() { _ = call.Stop(context.WithoutCancel(ctx)) }
+	scope := i.scope.Child("call")
+	next := new(atomic.Pointer[Call])
+	ctx = context.WithValue(di.WithScope(ctx, scope), nextCall{}, next)
+	next.Store(&Call{Method: method, Context: ctx})
+	// A constructor, not a Value: the *Call is read when first resolved, so
+	// pointCall can still move it to the handler's context.
+	scope.Wire[*Call](next.Load)
+	return ctx, func() { _ = scope.Stop(context.WithoutCancel(ctx)) }
+}
+
+// nextCall keys the *Call a call's scope serves once it is first resolved.
+type nextCall struct{}
+
+// pointCall makes ctx the context of the *Call ctx's call scope serves, unless
+// that scope has resolved its *Call already.
+func pointCall(ctx context.Context) {
+	if next, ok := ctx.Value(nextCall{}).(*atomic.Pointer[Call]); ok {
+		next.Store(&Call{Method: next.Load().Method, Context: ctx})
+	}
 }
 
 // stream is ss with the call's context.

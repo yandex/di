@@ -22,10 +22,15 @@ type (
 	edgeMissing struct{}
 )
 
-// Binding.Scope is the scope a binding was registered through.
-func TestBindingScope(t *testing.T) {
+// Binding.Owner is the scope a binding was registered through, and so is the
+// deprecated Binding.Scope it replaces.
+func TestBindingOwner(t *testing.T) {
 	app := di.New()
-	if b := app.Value(&edgeA{}); b.Scope() != app {
+	b := app.Value(&edgeA{})
+	if b.Owner() != app {
+		t.Errorf("Owner() = %p, want %p", b.Owner(), app)
+	}
+	if b.Scope() != app { //nolint:staticcheck // the deprecated accessor still answers
 		t.Errorf("Scope() = %p, want %p", b.Scope(), app)
 	}
 }

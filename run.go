@@ -13,7 +13,8 @@ import (
 )
 
 // Shutdown asks a running Run to stop and records the cause it should return.
-// It never blocks, may be called from any goroutine, and the first call wins.
+// It does not wait for the stop, may be called from any goroutine, and the
+// first call wins.
 // It propagates to ancestor scopes, so a service in a child scope can stop the
 // application.
 func (s *Scope) Shutdown(cause error) {
@@ -46,7 +47,7 @@ var exitSignals = []os.Signal{os.Interrupt, syscall.SIGTERM}
 // hooks Start runs receive expires after d, and once it has, the start ends at
 // the next step and rolls back what it had started. The default is 15 seconds;
 // a d of zero or less takes the bound off, leaving the start bounded only by
-// the context Run was called with.
+// the context Run was called with and a second signal.
 //
 // It bounds that phase and no more. A constructor reads Scope.Context, which
 // stays the context Run was called with, and a worker runs for as long as its
@@ -56,34 +57,41 @@ var exitSignals = []os.Signal{os.Interrupt, syscall.SIGTERM}
 // phase ends between steps.
 func StartTimeout(d time.Duration) RunOption { return func(c *runConfig) { c.startTimeout = d } }
 
-// StopTimeout bounds how long Stop may take once Run decides to exit.
-// The default is 15 seconds.
+// StopTimeout bounds how long Stop may take once Run decides to exit. The
+// default is 15 seconds; a d of zero or less takes the bound off, leaving the
+// stop bounded only by a second signal.
 func StopTimeout(d time.Duration) RunOption { return func(c *runConfig) { c.stopTimeout = d } }
+
+// within bounds ctx by d, unless d takes the bound off.
+func within(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, d)
+}
 
 // startContext bounds the start phase. It is not the context the scope keeps:
 // that one outlives the phase, and start is given both.
-func (c runConfig) startContext(ctx context.Context) (context.Context, func()) {
-	if c.startTimeout <= 0 {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, c.startTimeout)
+func (c runConfig) startContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return within(ctx, c.startTimeout)
 }
 
 // stopContext builds the context Run stops with: detached from the caller's,
 // bounded by StopTimeout, and cancelled by a second signal. A rollback from a
 // failed Start gets the same context.
 func (c runConfig) stopContext(ctx context.Context) (context.Context, func()) {
-	stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), c.stopTimeout)
+	stopCtx, cancelStop := within(context.WithoutCancel(ctx), c.stopTimeout)
 	forceCtx, cancelForce := signal.NotifyContext(stopCtx, exitSignals...)
 	return forceCtx, func() { cancelForce(); cancelStop() }
 }
 
 // Run starts the scope within StartTimeout and blocks until ctx is cancelled,
 // a termination signal arrives, or Shutdown is called. It then stops the scope
-// within StopTimeout; a second signal during the stop cancels that context so
-// a hung hook cannot keep the process alive. Run returns the Start error, the
-// error passed to Shutdown, and any Stop errors, joined; a worker that died on
-// its own is reported once.
+// within StopTimeout. A signal during the start is acted on once the start
+// has finished. A second signal cancels the context of whichever phase is
+// running, so a hook that honours its context cannot keep the process alive.
+// Run returns the Start error, the error passed to Shutdown, and any Stop
+// errors, joined; a worker that died on its own is reported once.
 func (s *Scope) Run(ctx context.Context, opts ...RunOption) error {
 	cfg := runConfig{startTimeout: defaultTimeout, stopTimeout: defaultTimeout}
 	for _, o := range opts {
@@ -103,7 +111,10 @@ func (s *Scope) Run(ctx context.Context, opts ...RunOption) error {
 
 	startCtx, cancelStart := cfg.startContext(ctx)
 	defer cancelStart() // a configuration rejection unwinds past the call below
+	// The first signal waits for the start to finish; a second ends it.
+	stopForcing := onSecondSignal(cancelStart)
 	err := s.start(ctx, startCtx, stop)
+	stopForcing()
 	cancelStart() // the phase is over; the scope keeps ctx, not startCtx
 	if err != nil {
 		// The rollback runs the hooks, so a worker can die and publish its
@@ -119,6 +130,32 @@ func (s *Scope) Run(ctx context.Context, opts ...RunOption) error {
 	stopErr := stop()
 	// Read after the stop: a worker that died during it publishes then.
 	return joinCause(stopErr, s.publishedCause())
+}
+
+// onSecondSignal calls force when a second exit signal arrives, counting from
+// now, until the returned function stops it listening. It is registered up
+// front, so two signals in quick succession are both counted.
+func onSecondSignal(force func()) (stop func()) {
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, exitSignals...)
+	done := make(chan struct{})
+	go func() {
+		for n := 0; ; {
+			select {
+			case <-sigs:
+				if n++; n == 2 {
+					force()
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() {
+		signal.Stop(sigs)
+		close(done)
+	}
 }
 
 // publishedCause reports the failure Shutdown recorded, without waiting for

@@ -3,6 +3,7 @@ package di_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -530,32 +531,59 @@ func TestOverriddenWrapperNoLongerPinsTheParent(t *testing.T) {
 	}
 }
 
-// A chain an Override replaces lets go of what it wraps only as far as
-// nothing live still composes over it. A grandchild wraps the first of two
-// wrappers in its parent, and the parent overrides the chain: the first
-// wrapper still serves the grandchild, so the root's registration stays
-// guarded until the grandchild stops. (review 6, 2)
-func TestOverriddenChainStillPinnedByADescendant(t *testing.T) {
+// An Override replaces every link of the chain registered in its scope, so
+// it is rejected while a wrapper outside the chain composes over any of them,
+// however many links stand between: a second wrapper in the scope once made
+// the same shape accepted, leaving the descendant serving a chain nothing else
+// reached. Once that wrapper's scope stops, the Override goes through.
+// (review 6, 2; pre-1.0 review)
+func TestOverrideOfAChainIsRejectedWhileADescendantWrapsAnyLink(t *testing.T) {
+	for _, links := range []int{1, 2} {
+		t.Run(fmt.Sprint(links, " links"), func(t *testing.T) {
+			root := di.New()
+			root.Wire[wStore](newWPG)
+			mid := root.Child("mid")
+			mid.Wrap[wStore](newWTracing)
+			leaf := mid.Child("leaf")
+			leaf.Wrap[wStore](newWTracing)
+			if links == 2 {
+				mid.Wrap[wStore](newWTracing)
+			}
+			mid.Wire[wStore](func() wStore { return &wPG{} }).Override()
+			rejected(t, "it is wrapped at", func() { _, _ = mid.Resolve[wStore]() })
+
+			if err := leaf.Stop(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := mid.Get[wStore]().Kind(); got != "pg" {
+				t.Fatalf("mid got %s once the wrapper over its chain stopped", got)
+			}
+			root.Wire[wStore](func() wStore { return &wPG{} }).Override()
+			if got := root.Get[wStore]().Kind(); got != "pg" {
+				t.Fatalf("root got %s: the replaced chain still holds its mark", got)
+			}
+		})
+	}
+}
+
+// A Wrap in a scope whose ancestor has stopped never serves, so it leaves no
+// mark on what it wraps: here it would have kept the root from overriding its
+// own registration for good. (pre-1.0 review)
+func TestWrapUnderAStoppedAncestorLeavesNoMark(t *testing.T) {
 	root := di.New()
 	root.Wire[wStore](newWPG)
 	mid := root.Child("mid")
-	mid.Wrap[wStore](newWTracing)
-	leaf := mid.Child("leaf")
-	leaf.Wrap[wStore](newWTracing)
-	mid.Wrap[wStore](newWTracing)
-	mid.Wire[wStore](func() wStore { return &wPG{} }).Override()
-	if got := mid.Get[wStore]().Kind(); got != "pg" {
-		t.Fatalf("mid got %s", got)
-	}
-
-	root.Wire[wStore](func() wStore { return &wPG{} }).Override()
-	rejected(t, "it is wrapped at", func() { _, _ = root.Resolve[wStore]() })
-
-	if err := leaf.Stop(t.Context()); err != nil {
+	if err := mid.Stop(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got := root.Get[wStore]().Kind(); got != "pg" {
-		t.Fatalf("root got %s once the last wrapper over the chain stopped", got)
+	late := mid.Child("late") // made after mid's teardown, so nothing stops it
+	late.Wrap[wStore](newWTracing)
+	if _, err := late.Resolve[wStore](); !errors.Is(err, di.ErrStopped) {
+		t.Fatalf("late resolved: %v", err)
+	}
+	root.Wire[wStore](func() wStore { return &wPG{} }).Override()
+	if _, err := root.Resolve[wStore](); err != nil {
+		t.Fatal(err)
 	}
 }
 

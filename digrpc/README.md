@@ -34,7 +34,11 @@ server and reads the scope off the context it is handed, with
 `di.FromContext`. `Register[H]` instead resolves the implementation from each
 call's scope, so it is a service like any other: `Scoped()` when it takes the
 call, built after the server's interceptors have run, and a constructor
-returning a status error fails the call with that status.
+returning a status error fails the call with that status. Its `*Call` holds
+the context the handler is called with, so what an interceptor given after
+`ic.Options()` adds, such as the caller's identity, is there for its
+constructors, unless something in that call's scope resolved the `*Call`
+first.
 
 A call scope is a leaf as far as the declared graph goes, so validate it as
 one:

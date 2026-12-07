@@ -3,7 +3,8 @@ package di
 // Rendering the graph. Nothing here takes part in resolution or teardown: it
 // reads the edges resolve.go records while constructors run, under the
 // instance's owning mutex and never two of those at once, and the dependency
-// lists Wire declares, which never change after registration.
+// lists Wire and Wrap declare, read only once committed, since Needs edits
+// them until then.
 
 import (
 	"fmt"
@@ -17,13 +18,15 @@ import (
 // registration site, followed by what needed it.
 //
 // A built service has a recorded tree. One that has not been built is
-// reported as such; if it was registered with Wire, its declared dependencies
-// are drawn under it with dashed edges, each continuing as a recorded tree
-// where built and a declared one where not, and "declared by" lists the
-// unbuilt services that declare it. A closure that has not run ends its
-// branch, and so does a key nothing provides. A key served by a group is
-// explained member by member, and a dependency reached twice is expanded once
-// and named on later visits.
+// reported as such; if it was registered with Wire or Wrap, its declared
+// dependencies are drawn under it with dashed edges, each continuing as a
+// recorded tree where built and a declared one where not, and "declared by"
+// lists the unbuilt services that declare it, each in the scope it would be
+// built in: a Scoped one in this scope when this scope resolves it. A closure
+// that has not run ends its branch, and so does a key nothing provides. A key
+// served by a group is explained member by member, and a dependency reached
+// twice is expanded once and named on later visits. Every node is one line,
+// a multi-line error included.
 //
 // A registration that came too late for somebody lists what it missed: a key
 // a constructor was told nothing provides, or a group member registered after
@@ -62,12 +65,13 @@ type found struct {
 }
 
 // groupMembers lists the group registered for k across the scope chain, in
-// the order All resolves them.
+// the order All resolves them: the outermost scope first, each scope's
+// members in registration order.
 func (s *Scope) groupMembers(k key) []found {
 	var out []found
-	for st := s.st; st != nil; st = st.parent {
+	for _, st := range s.st.lineage() {
 		st.freeze()
-		for _, b := range st.reg.Load().groups[k] {
+		for _, b := range st.reg.Load().groups[k] { // immutable: freeze appends to a copy
 			out = append(out, found{b: b, owner: st})
 		}
 	}
@@ -166,32 +170,37 @@ func (s *Scope) declaredInto(sb *strings.Builder, b *binding, holder *state, pre
 	}
 }
 
-// declaredBy lists the Wire bindings, in any scope of the container, that
-// declare b's key and would resolve it to b from their own scope, leaving out
-// the instances already named as needing it. It reads only committed
-// registrations and commits nothing: a root Explain must not be the call that
-// rejects a descendant's pending batch.
+// declaredBy lists the declared bindings, in any scope of the container, that
+// wrap b or would resolve b's key to b where they would be built, leaving out
+// the instances already named as needing it. A Scoped one is built in this
+// scope when this scope resolves it, and in its own otherwise. It reads only
+// committed registrations and commits nothing: a root Explain must not be the
+// call that rejects a descendant's pending batch.
 func (s *Scope) declaredBy(b *binding, except []dep) []string {
 	var out []string
 	for _, st := range walkScopes(s.st.root()) {
 		for _, d := range st.live() {
-			if d == b || slices.ContainsFunc(except, func(e dep) bool { return e.in.b == d }) {
+			holder := st
+			if d.scoped && s.st.resolves(d, st) {
+				holder = s.st
+			}
+			if d == b || slices.ContainsFunc(except, func(e dep) bool { return e.in.b == d && e.holder == holder }) {
 				continue
 			}
-			if d.inner != b && !declares(d, b, st) {
+			if d.inner != b && !reaches(d, b, holder) {
 				continue
 			}
-			out = append(out, d.key.String()+" in "+st.name)
+			out = append(out, d.key.String()+" in "+holder.name)
 		}
 	}
 	return out
 }
 
-// declares reports whether d's parameters would resolve to b from st. A key
+// reaches reports whether d's parameters would resolve to b from st. A key
 // and a group of one type are different bindings, so the kind of the parameter
 // decides which of the two a declaration reaches: a plain one what the index
 // serves, an AllOf one every member of the group.
-func declares(d, b *binding, st *state) bool {
+func reaches(d, b *binding, st *state) bool {
 	return slices.ContainsFunc(d.wants, func(w want) bool {
 		switch {
 		case w.k != b.key:
@@ -331,8 +340,11 @@ func (d dep) inspect() (phase string, deps []dep, fresh bool) {
 	return phaseWord(d.in), slices.Clone(d.in.deps), d.in.ph == phaseNew
 }
 
-// phaseWord names where an instance is in its lifecycle. Called with the
-// owning state's mutex held.
+// oneLine joins the lines of an error, which a node's line embeds.
+var oneLine = strings.NewReplacer("\r\n", "; ", "\n", "; ", "\r", "; ")
+
+// phaseWord names where an instance is in its lifecycle, on one line, since
+// it is part of a node's line. Called with the owning state's mutex held.
 func phaseWord(in *instance) string {
 	switch in.ph {
 	case phaseNew:
@@ -349,7 +361,7 @@ func phaseWord(in *instance) string {
 		return "stopped"
 	case phaseFailed:
 		if in.err != nil {
-			return "failed: " + in.err.Error()
+			return "failed: " + oneLine.Replace(in.err.Error())
 		}
 		return "failed"
 	}
@@ -506,14 +518,8 @@ func dotLabel(parts ...string) string {
 // resolution would, so a configuration this scope would reject is reported
 // by the same panic.
 func (s *Scope) Modules() string {
-	var chain []*state
-	for st := s.st; st != nil; st = st.parent {
-		st.freeze()
-		chain = append(chain, st)
-	}
-	// Ancestors first, so the report reads top-down like the scope tree.
 	var live []found
-	for _, st := range slices.Backward(chain) {
+	for _, st := range s.st.frozenChain() {
 		for _, b := range st.live() {
 			live = append(live, found{b, st})
 		}
@@ -587,7 +593,7 @@ func (r *modulesReport) add(b *binding, holder *state) {
 	switch {
 	case b.isValue:
 		return
-	case b.wants == nil:
+	case !b.declares:
 		addOnce(&m.unchecked, name)
 		return
 	}

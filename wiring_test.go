@@ -733,3 +733,60 @@ func TestClaimLeavesUnrelatedBatchesAlone(t *testing.T) {
 		t.Fatalf("between a wrapper and what it wraps: %v, %v", got, err)
 	}
 }
+
+// A group lists the outermost scope's members first and each scope's in
+// registration order, whatever order they were built in, through All and
+// through a declared AllOf parameter alike. (pre-1.0 review)
+func TestGroupOrderIsOutermostFirstInRegistrationOrder(t *testing.T) {
+	names := func(hs []Handler) string {
+		var out []string
+		for _, h := range hs {
+			out = append(out, h.name)
+		}
+		return strings.Join(out, " ")
+	}
+	type routes struct{ hs []Handler }
+	s := di.New()
+	s.Value(Handler{"r1"}).Group()
+	s.Value(Handler{"r2"}).Group().Eager()
+	child := s.Child("child")
+	child.Value(Handler{"c1"}).Group()
+	child.Value(Handler{"c2"}).Group()
+	child.Wire[*routes](func(hs []Handler) *routes { return &routes{hs} }).Needs(di.AllOf[Handler]())
+	if err := s.Start(t.Context()); err != nil { // builds r2 before r1
+		t.Fatal(err)
+	}
+	const want = "r1 r2 c1 c2"
+	if got := names(child.All[Handler]()); got != want {
+		t.Errorf("All: %s, want %s", got, want)
+	}
+	if got := names(child.Get[*routes]().hs); got != want {
+		t.Errorf("AllOf: %s, want %s", got, want)
+	}
+}
+
+// A nil constructor or hook is rejected at the call that passed it, rather
+// than failing the build or the step it was for. (pre-1.0 review)
+func TestNilFunctionsAreRejectedAtRegistration(t *testing.T) {
+	for name, reg := range map[string]func(s *di.Scope){
+		"Provide": func(s *di.Scope) { s.Provide((func(*di.Scope) *DB)(nil)) },
+		"OnStart": func(s *di.Scope) { s.Value(&DB{}).OnStart(nil) },
+		"OnDrain": func(s *di.Scope) { s.Value(&DB{}).OnDrain(nil) },
+		"OnStop":  func(s *di.Scope) { s.Value(&DB{}).OnStop(nil) },
+		"Go":      func(s *di.Scope) { s.Value(&DB{}).Go(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mustPanic(t, "is nil", func() { reg(di.New()) })
+		})
+	}
+}
+
+// A builder method after the scope committed its registrations names that
+// commit, whichever call made it: Validate does, as a resolution does.
+// (pre-1.0 review)
+func TestBuilderAfterValidateNamesTheCommit(t *testing.T) {
+	s := di.New()
+	b := s.Value(&DB{})
+	s.Validate()
+	mustPanic(t, "after scope root committed its registrations", func() { b.Eager() })
+}
