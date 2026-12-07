@@ -34,14 +34,21 @@ It is enough to provide us such notification once.
 Run the full gate before submitting:
 
 ```sh
-test -z "$(gofmt -l .)" && go vet ./... && go test -race -count=1 ./... \
+test -z "$(gofmt -l .)" && go vet ./... \
+  && go test -race -count=1 -run '^(TestMachine|TestProperty|FuzzMachine)' ./... \
+  && go test -race -count=1 -skip '^(TestMachine|TestProperty|FuzzMachine)' -coverprofile=coverage.out ./... \
+  && sh scripts/uncovered.sh coverage.out \
   && golangci-lint run ./... \
   && go run github.com/campoy/embedmd@v1.0.0 -d README.md docs/GUIDE.md
 ```
 
 Tests include regressions, randomized registration and operation sequences,
-lifecycle models, concurrent race checks, and fuzz targets. For changes to
-resolution or teardown, also run:
+lifecycle models, concurrent race checks, and fuzz targets. The hand-written
+tests alone must reach every statement, on every run: `scripts/uncovered.sh`
+names any block none reaches, and a race window needs a test that steps
+through it deterministically, with channels or `testing/synctest`, not one
+that reaches it by luck. The randomized and fuzz tests hunt for bugs and count
+for nothing towards that. For changes to resolution or teardown, also run:
 
 ```sh
 go test -race -run '^$' -fuzz 'FuzzMachine$' -fuzztime 2m .

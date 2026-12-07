@@ -7,6 +7,28 @@ below says plainly whether an upgrade can break a caller.
 
 ## [Unreleased]
 
+No caller can tell the difference: a few unreachable branches are gone and
+nothing else in the library moves.
+
+### Testing
+
+- CI now fails unless a hand-written test reaches every statement of `di`,
+  `dihttp`, `dislog` and `digrpc`, on every run, and names each block none
+  reaches (`scripts/uncovered.sh`). The 98% floor and the 90% floor on what
+  the generators reach are gone, and `scripts/generatorgap.go` with them: a
+  floor let any thirty statements go untested unnamed, and the generators'
+  share moved with whichever races they won. The generated tests still run
+  and still fail CI on a broken invariant; they no longer count toward
+  coverage.
+- Every race window that coverage depends on is stepped through rather than
+  raced into: blocked hooks, cancelled contexts and `testing/synctest`, so
+  the rule holds at any `GOMAXPROCS`.
+- The branches no test could reach are deleted, each with the invariant that
+  kills it written where it is relied on: a failed instance always has its
+  error, a constructor asking for a key always has its instance, a missing
+  key is always reported from inside a resolution, and a stopped scope
+  always has the context of the `Stop` that stopped it.
+
 ## [0.21.0] - 2026-12-07
 
 Variadic constructors, and the findings of a review of the whole library

@@ -49,19 +49,23 @@ go run github.com/campoy/embedmd@v1.0.0 -w README.md docs/GUIDE.md   # re-embed 
 go run scripts/og.go                          # redraw the social card after a logo change
 cd benchmarks && go test -bench . -benchmem   # separate module
 cd examples && go test ./...                  # separate module
-cd digrpc && go test -race ./... && golangci-lint run ./...   # separate module
+cd digrpc && go test -race -coverprofile=coverage.out ./... && sh ../scripts/uncovered.sh coverage.out && golangci-lint run ./...   # separate module
 cd examples && go test ./guide -update        # rewrite testdata/ after rewiring the guide app
 cd site && npm ci && npm run check && npm run build   # guide site; BASE_PATH=/di for Pages
 
-go test -count=1 -run 'TestMachine|TestConcurrent|TestProperty|FuzzMachine' -coverprofile=gen.out .
-go test -count=1 -coverprofile=all.out .
-go run scripts/generatorgap.go -floor 90 gen.out all.out   # what only hand-written tests reach
+go test -race -count=1 -skip '^(TestMachine|TestProperty|FuzzMachine)' -coverprofile=coverage.out ./...
+sh scripts/uncovered.sh coverage.out          # blocks no hand-written test reaches
+go test -count=1 -run '^(TestMachine|TestProperty|FuzzMachine)' -coverprofile=gen.out . \
+  && go tool cover -html=gen.out              # what the generators reach
 ```
 
 The full gate, as one chain, the way CI runs it — run this before committing:
 
 ```sh
-test -z "$(gofmt -l .)" && go vet ./... && go test -race -count=1 ./... \
+test -z "$(gofmt -l .)" && go vet ./... \
+  && go test -race -count=1 -run '^(TestMachine|TestProperty|FuzzMachine)' ./... \
+  && go test -race -count=1 -skip '^(TestMachine|TestProperty|FuzzMachine)' -coverprofile=coverage.out ./... \
+  && sh scripts/uncovered.sh coverage.out \
   && golangci-lint run ./... \
   && go run github.com/campoy/embedmd@v1.0.0 -d README.md docs/GUIDE.md
 ```
@@ -527,7 +531,28 @@ test teardown into the impatient path that defers releases; and
 `lifecycle_test.go` compares `s.Context()` against `context.Background()` by
 identity, which is the documented pre-`Start` default.
 
-Five layers, each catching a different class.
+Five layers, each catching a different class, and one rule over them.
+
+**Every statement is reached by a hand-written test, on every run.** CI runs
+the suite in two halves. The generated tests — `TestMachine*`, `TestProperty*`,
+`FuzzMachine*`; a new one takes one of those prefixes — hunt for bugs and count
+for nothing here, since what they reach changes from run to run. The rest must
+reach every block of `di`, `dihttp` and `dislog`, and of `digrpc` in its own
+step; `scripts/uncovered.sh` names any block none reaches. A race window needs
+a test that steps through it: a hook blocked on a channel, a context cancelled
+before the call, or `testing/synctest`, whose `Wait` returns once every
+goroutine is blocked on a channel (`TestChildResweepMeetsTheRootsDrain` steps
+two `Stop`s that way; a real network listener is never durably blocked, so a
+server test uses channels). A test that reaches a window by luck passes on a
+laptop and fails on a 4-core runner; run the gate's coverage half with
+`GOMAXPROCS=1`, and again skipping every test that sleeps, to find one. `edges_test.go` and
+`edges_internal_test.go` hold the tests that exist to name a branch. A branch
+no test can reach is deleted once the invariant that makes it dead is written
+down where it is relied on, never folded into a covered condition: statement
+coverage counts blocks, so `a == nil || b` counts as covered when only `b`
+ever decides, which is how `declined` hid the dead check `readGroup` showed.
+And it is a floor, not a proof: every line ran once, not every condition both
+ways.
 
 **Regression files** — one test per historical defect, grouped by the part of the
 library the defect lived in: `cycles_test.go` (resolution path),
@@ -613,10 +638,9 @@ scheduling points and a seed picks who goes next, so `TestMachineScheduled`
 replays one sequence under many orderings with every oracle live. It explores
 rather than verifies. `TestMachineConcurrentShapes` builds op sequences directly,
 since a byte seed must survive four modulos to reach one interleaving; its
-shapes are what the coverage gap said no random sequence reached, the last one
-the build `publish` undoes, which random sequences reached one run in six and
-the generator floor felt. Delete either deferred release in `lifecycle.go` and
-C9 fails.
+shapes are what no random sequence reached, the last one the build `publish`
+undoes, which random sequences reached one run in six. Delete either deferred
+release in `lifecycle.go` and C9 fails.
 
 `FuzzMachine` and `FuzzMachineConcurrent` run the same invariants under
 coverage-guided search; the corpus in `testdata/fuzz/` is committed and CI runs
@@ -629,13 +653,12 @@ driver renders inside its lanes — the only way a generator meets an instance
 mid-build and the only thing putting the renderers' reads under `-race`. Both
 tolerate a configuration rejection from `Explain` and nothing else.
 
-`scripts/generatorgap.go` maps what only hand-written tests reach, which is where
-the next review will dig: every defect the September 2026 reviews found lived on
-such a line. CI runs it with a floor of 90%; move the floor up when it moves. CI
-also checks its arithmetic against `go tool cover -func`, because it has been
-wrong twice — keying blocks by line number (eighteen library lines carry more
-than one), and attributing a block to a function in the wrong file. A tool that
-measures a gap has to be measured itself.
+What the generators do *not* reach is still where the next review will dig:
+every defect the September 2026 reviews found lived on a line only a
+hand-written test reached. The coverage rule says such a line has a test, not
+that the generators meet it in combination; a shape for it, as
+`TestMachineConcurrentShapes` has, is what does that. `go tool cover -html` of
+the generated half (see Commands) shows where they are blind.
 
 **The recurring lesson is about *shapes*, not oracles.** Adding C6 changed nothing
 until the driver gained a registration that is `Scoped` **and** draining: one
@@ -651,15 +674,13 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
 - **Examples in `README.md` and `docs/GUIDE.md` are generated** from `examples/`
   with embedmd markers. `gofmt -w` the example *before* re-embedding both files,
   or CI fails the sync check.
-- **The coverage badge states a floor; the report is published with the site.**
-  `ci.yml` fails the `test` job when `go test -race ./...` covers less than
-  98% of statements, and the README badge is a static shield saying so,
-  linking to the `go tool cover -html` report `pages.yml` writes into
-  `site/build`. The report covers `di`, `dihttp` and `dislog`, and moves a
-  little with every run, which is why the badge is not a measurement. The
-  site workflow's path filter includes `**/*.go` so the report follows the
-  code; narrowing it back to `site/` would freeze it with nothing failing.
-  What stays uncovered is listed under "Tooling caveats".
+- **The coverage badge says 100%, which CI enforces; the report is published
+  with the site.** The `test` job fails when the hand-written tests leave a
+  statement of `di`, `dihttp` or `dislog` unreached (see "Testing strategy"),
+  and the README badge is a static shield linking to the `go tool cover
+  -html` report `pages.yml` writes into `site/build`. The site workflow's
+  path filter includes `**/*.go` so the report follows the code; narrowing it
+  back to `site/` would freeze it with nothing failing.
 - **`examples/` and `benchmarks/` are separate modules** with `replace ../`, so
   the root module keeps zero requires. A root `go test ./...` does not cover the
   examples and `golangci-lint run ./...` does not lint them; CI runs them in
@@ -673,7 +694,7 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   `digrpc/vX.Y.Z`; `release.yml` matches `v*` only, so those tags publish no
   GitHub release and need no CHANGELOG section. Its tests use grpc's own
   health service over `bufconn`, so nothing is generated from protobuf. The
-  coverage badge does not include it. `examples/` reaches it through a second
+  coverage report does not include it, though CI holds it to the same rule. `examples/` reaches it through a second
   `replace`, and `examples/grpc` is the lifecycle example the README embeds.
   `Register[H]` copies the generated `ServiceDesc` with its handlers replaced:
   a unary wrapper hands the generated handler a fake interceptor, so the
@@ -806,19 +827,6 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   result, at a trigger that moved as the test package grew. v2.14.0 ships
   v0.8.1, which runs it clean, so the exclusion is gone; if the crash comes
   back, exclude it again rather than contorting the code.
-- **What no test covers, and why the floor is 98 and not 100.** A dozen
-  statement blocks are race windows or defensive defaults: `drainIfNeeded`
-  waiting out another Stop's drain and the deadline on that wait, `visit`
-  timing out on a scope another Stop owns, `stopContext`'s fallback when
-  nothing recorded a Stop, `hold`'s contended branches and the `nil, false`
-  they make `resolve` return, `admit`'s "it has already been resolved"
-  (which needs a resolution held across a parallel first use), `readGroup`
-  with no instance to record on, `phaseWord`'s "failed" without an error and
-  its "unknown" arm, and `moduleName` of a function reflect cannot name. The
-  concurrent tests reach some of them on some runs, which is the whole of
-  the badge's movement. Everything else is covered by a test that names its
-  branch: `edges_test.go` and `edges_internal_test.go` hold the ones the
-  rest of the suite reached by luck or not at all.
 - Bisecting a lint crash needs care: reverting one file can break the build, and
   golangci-lint then reports "0 issues" for a package it never analysed. Check
   the package still compiles at each step.

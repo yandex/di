@@ -52,8 +52,8 @@ jobs:
         env:
           BASE_PATH: /di
       # Written into the built site, where the README badge links to it. The
-      # badge itself states the floor ci.yml enforces rather than this number,
-      # which moves a little with every run. The profile covers di, dihttp and
+      # badge states what ci.yml enforces, a hand-written test reaching every
+      # statement, so this reads 100%. The profile covers di, dihttp and
       # dislog: examples/ and benchmarks/ are separate modules and not part of
       # the report.
       - name: coverage report, into the artifact

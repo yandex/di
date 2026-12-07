@@ -294,3 +294,55 @@ func TestServeASecondKey(t *testing.T) {
 		}
 	}
 }
+
+// drainHold is a root service whose drain hook holds the root's sweep.
+type drainHold struct{}
+
+// A server built into a scope after the root's drain has already swept that
+// scope is stopped by the scope's own Stop with no drain: the worker closes
+// it as its context is cancelled.
+func TestServeClosesAServerTheDrainMissed(t *testing.T) {
+	app := di.New()
+	entered, release := make(chan struct{}), make(chan struct{})
+	app.Provide(func(*di.Scope) *drainHold { return &drainHold{} }).
+		OnDrain(func(context.Context, *drainHold) error { close(entered); <-release; return nil })
+	_ = app.Get[*drainHold]()
+	if err := app.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	child := app.Child("child")
+	dihttp.Serve(child.Wire[*http.Server](func() *http.Server {
+		return &http.Server{Addr: "127.0.0.1:0", Handler: http.HandlerFunc(hello)}
+	}))
+	var drained atomic.Bool
+	app.Observe(func(ev di.Event) {
+		if ev.Kind == di.EventDrain && ev.Name == "*http.Server" {
+			drained.Store(true)
+		}
+	})
+
+	rootStopped := make(chan error, 1)
+	go func() { rootStopped <- app.Stop(t.Context()) }()
+	<-entered // the root's sweep has drained the child and moved on
+
+	addr := "http://" + child.Get[*http.Server]().Addr
+	client := &http.Client{Timeout: 5 * time.Second}
+	res, err := client.Get(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if err := child.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Get(addr); err == nil {
+		t.Error("the server still serves after its scope stopped")
+	}
+	close(release)
+	if err := <-rootStopped; err != nil {
+		t.Fatal(err)
+	}
+	if drained.Load() {
+		t.Error("the server was drained; the test needs a server the drain missed")
+	}
+}

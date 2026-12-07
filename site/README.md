@@ -157,5 +157,5 @@ is the one thing on this site no local build reproduces; and the workflow's
 path filter has `**/*.go` in it, so a change to Go code deploys the site.
 Narrow that filter back to `site/` and the report goes on showing whenever the
 site last changed, with nothing failing to say so. The coverage badge in the
-root README does not read from the site: it states the floor `ci.yml`
-enforces.
+root README does not read from the site: it states what `ci.yml` enforces,
+that a hand-written test reaches every statement.

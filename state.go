@@ -303,18 +303,19 @@ func (st *state) everStarted() bool {
 	return ctx != nil
 }
 
-// stopContext returns the context Stop was called with, or a background one
-// if the scope was stopped without recording it.
+// stopContext returns the context of the Stop that stopped this scope, its
+// own or an ancestor's. Call it only on a stopped scope: only a Stop that
+// recorded its context marks a scope stopped, so the walk ends at one.
 func (st *state) stopContext() context.Context {
-	for ; st != nil; st = st.parent {
+	for {
 		st.mu.Lock()
 		ctx := st.stopCtx
 		st.mu.Unlock()
 		if ctx != nil {
 			return ctx
 		}
+		st = st.parent
 	}
-	return context.Background()
 }
 
 // instanceFor picks the instance a resolution uses: a singleton has one for

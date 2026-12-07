@@ -262,13 +262,9 @@ func moduleName(m Module) string {
 	if m == nil {
 		return ""
 	}
-	fn := runtime.FuncForPC(reflect.ValueOf(m).Pointer())
-	if fn == nil {
-		return ""
-	}
-	name := fn.Name()
-	if i := strings.LastIndex(name, "/"); i >= 0 {
-		name = name[i+1:]
+	name := runtime.FuncForPC(reflect.ValueOf(m).Pointer()).Name() // "" for a nil *Func
+	if _, last, ok := strings.CutLast(name, "/"); ok {
+		return last
 	}
 	return name
 }
