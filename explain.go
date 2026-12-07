@@ -343,29 +343,25 @@ func (d dep) inspect() (phase string, deps []dep, fresh bool) {
 // oneLine joins the lines of an error, which a node's line embeds.
 var oneLine = strings.NewReplacer("\r\n", "; ", "\n", "; ", "\r", "; ")
 
+// phaseWords names each phase but phaseFailed, which phaseWord spells with
+// its error.
+var phaseWords = [...]string{
+	phaseNew:      "not built",
+	phaseBuilding: "building",
+	phaseBuilt:    "built",
+	phaseStarting: "starting",
+	phaseStarted:  "started",
+	phaseStopped:  "stopped",
+}
+
 // phaseWord names where an instance is in its lifecycle, on one line, since
-// it is part of a node's line. Called with the owning state's mutex held.
+// it is part of a node's line. A failed instance always carries its error.
+// Called with the owning state's mutex held.
 func phaseWord(in *instance) string {
-	switch in.ph {
-	case phaseNew:
-		return "not built"
-	case phaseBuilding:
-		return "building"
-	case phaseBuilt:
-		return "built"
-	case phaseStarting:
-		return "starting"
-	case phaseStarted:
-		return "started"
-	case phaseStopped:
-		return "stopped"
-	case phaseFailed:
-		if in.err != nil {
-			return "failed: " + oneLine.Replace(in.err.Error())
-		}
-		return "failed"
+	if in.ph == phaseFailed {
+		return "failed: " + oneLine.Replace(in.err.Error())
 	}
-	return "unknown"
+	return phaseWords[in.ph]
 }
 
 // lifetime names how a binding is kept, in the words the API uses.

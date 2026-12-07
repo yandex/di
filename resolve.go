@@ -74,7 +74,7 @@ func (r *resolver) onPath(b *binding, holder *state) bool {
 }
 
 func (r *resolver) path() string {
-	if r == nil || r.b == nil {
+	if r.b == nil { // a top-level resolution; every caller has entered one
 		return ""
 	}
 	return " (needed by " + r.pathStr() + ")"
@@ -285,16 +285,15 @@ func (st *state) claim(k key) (*binding, *state) {
 	var b *binding
 	var owner, end *state
 	for at := st; at != nil && b == nil; at = at.parent {
-		if b = at.reg.Load().index[k]; b != nil { // the owner is not locked
-			owner, end = at, at
-			break
+		var to *state
+		if b = at.reg.Load().index[k]; b == nil { // the owner is not locked
+			at.mu.Lock()
+			to = at.served[k]
+			if b = at.reg.Load().index[k]; b == nil {
+				at.markLocked(k)
+			}
+			at.mu.Unlock()
 		}
-		at.mu.Lock()
-		to := at.served[k]
-		if b = at.reg.Load().index[k]; b == nil {
-			at.markLocked(k)
-		}
-		at.mu.Unlock()
 		switch {
 		case b != nil:
 			owner, end = at, at
@@ -376,8 +375,8 @@ type decline struct {
 func (r *resolver) declined(k key, from *state) {
 	r.holder.mu.Lock()
 	defer r.holder.mu.Unlock()
-	asker := r.holder.instanceAt(r.b)
-	if asker == nil || slices.Contains(asker.declines, decline{k, from}) {
+	asker := r.holder.instanceAt(r.b) // made before its constructor ran
+	if slices.Contains(asker.declines, decline{k, from}) {
 		return
 	}
 	asker.declines = append(asker.declines, decline{k, from})
@@ -401,10 +400,7 @@ type groupRead struct {
 func (r *resolver) readGroup(k key, from *state, seen []*binding) {
 	r.holder.mu.Lock()
 	defer r.holder.mu.Unlock()
-	asker := r.holder.instanceAt(r.b)
-	if asker == nil {
-		return
-	}
+	asker := r.holder.instanceAt(r.b) // made before its constructor ran
 	if i := slices.IndexFunc(asker.reads, func(o groupRead) bool { return o.k == k && o.from == from }); i >= 0 {
 		for _, b := range seen {
 			if !slices.Contains(asker.reads[i].seen, b) {
@@ -486,11 +482,8 @@ func (s *Scope) resolveBy(b *binding, owner *state, byKey bool) (any, bool) {
 func (r *resolver) dependOn(in *instance, holder *state) {
 	r.holder.mu.Lock()
 	defer r.holder.mu.Unlock()
-	// The asking instance exists, since resolve made it before running the
-	// constructor; the nil check guards the recording only, because a mistake
-	// here must not break resolution.
-	asker := r.holder.instanceAt(r.b)
-	if asker == nil || slices.ContainsFunc(asker.deps, func(d dep) bool { return d.in == in }) {
+	asker := r.holder.instanceAt(r.b) // made before its constructor ran
+	if slices.ContainsFunc(asker.deps, func(d dep) bool { return d.in == in }) {
 		return
 	}
 	asker.deps = append(asker.deps, dep{in: in, holder: holder})

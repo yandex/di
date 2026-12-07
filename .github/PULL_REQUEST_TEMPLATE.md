@@ -21,7 +21,9 @@
 - [ ] `CHANGELOG.md` has an entry under `## [Unreleased]` that says plainly
       whether an upgrade can break a caller -- or this is a docs- or site-only
       change, which adds none.
-- [ ] A behaviour change has a test. A bug fix has a regression test that
+- [ ] Every statement is reached by a hand-written test; the gate names any
+      block none reaches. A behaviour change has a test. A bug fix has a
+      regression test that
       **fails against the commit before the fix**; say which commit, and tag the
       test the way its neighbours are tagged.
 - [ ] Edited `examples/`? Ran `gofmt -w examples/` and re-embedded `README.md`
@@ -31,13 +33,16 @@
       `examples/guide/`.
 
 ```sh
-test -z "$(gofmt -l .)" && go vet ./... && go test -race -count=1 ./... \
+test -z "$(gofmt -l .)" && go vet ./... \
+  && go test -race -count=1 -run '^(TestMachine|TestProperty|FuzzMachine)' ./... \
+  && go test -race -count=1 -skip '^(TestMachine|TestProperty|FuzzMachine)' -coverprofile=coverage.out ./... \
+  && sh scripts/uncovered.sh coverage.out \
   && golangci-lint run ./... \
   && go run github.com/campoy/embedmd@v1.0.0 -d README.md docs/GUIDE.md
 ```
 
 <!-- Generative suites are worth a run on anything touching resolution or
-     teardown, since they reach what the hand-written tests do not:
+     teardown, since they reach orderings no hand-written test spells out:
 
        go test -race -run '^$' -fuzz FuzzMachineConcurrent -fuzztime 2m .
 -->

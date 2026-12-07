@@ -420,3 +420,30 @@ func TestRegisterServesAMethodNamedApartFromItsGoMethod(t *testing.T) {
 		t.Errorf("got %v, log %q", res.GetStatus(), log)
 	}
 }
+
+// healthValue serves health checks as a value rather than through a pointer.
+type healthValue struct {
+	grpc_health_v1.UnimplementedHealthServer
+}
+
+func (healthValue) Check(context.Context, *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
+	return &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}, nil
+}
+
+// A service of a value type is served as one: another registrar is given its
+// zero value, and a call resolves one that nothing about is nil.
+func TestRegisterServesAValueType(t *testing.T) {
+	var c checking
+	digrpc.Register[healthValue](&c, &grpc_health_v1.Health_ServiceDesc)
+	if _, ok := c.impl.(healthValue); !ok {
+		t.Errorf("registrar given %#v, want a healthValue", c.impl)
+	}
+	app := di.Test(t)
+	app.Use(digrpc.Module)
+	app.Value(healthValue{})
+	srv := grpc.NewServer(digrpc.New(app).Options()...)
+	digrpc.Register[healthValue](srv, &grpc_health_v1.Health_ServiceDesc)
+	if _, err := grpc_health_v1.NewHealthClient(dial(t, srv)).Check(t.Context(), &grpc_health_v1.HealthCheckRequest{}); err != nil {
+		t.Fatal(err)
+	}
+}

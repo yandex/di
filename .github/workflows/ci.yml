@@ -34,11 +34,12 @@ jobs:
         with:
           version: v2.15.0
           working-directory: digrpc
-      - name: digrpc vet and test
+      - name: digrpc vet and test, every statement reached
         working-directory: digrpc
         run: |
           go vet ./...
-          go test -race -count=1 ./...
+          go test -race -count=1 -coverprofile=coverage.out ./...
+          sh ../scripts/uncovered.sh coverage.out
       - name: Documentation examples are in sync
         run: go run github.com/campoy/embedmd@v1.0.0 -d README.md docs/GUIDE.md
       - name: examples vet, test and run
@@ -51,33 +52,16 @@ jobs:
           go run ./explain
           go run ./observe
           go run ./reload
-      - name: test
-        run: go test -race -count=1 -coverprofile=coverage.out ./...
-      # The README badge states this floor rather than a measurement, since
-      # the concurrent tests reach a slightly different set of lines on every
-      # run; what is left uncovered is a handful of race windows and
-      # defensive defaults, listed under "Tooling caveats" in CLAUDE.md.
-      - name: coverage floor
+      # The generated tests hunt for bugs; what they reach changes from run to
+      # run, so they count for nothing below.
+      - name: generated tests
+        run: go test -race -count=1 -run '^(TestMachine|TestProperty|FuzzMachine)' ./...
+      # Every statement is reached by a hand-written test, every run: a block
+      # no test reaches fails the job and is named.
+      - name: hand-written tests reach every statement
         run: |
-          pct=$(go tool cover -func=coverage.out | tail -1 | awk '{print $NF}')
-          echo "coverage $pct"
-          awk -v n="${pct%\%}" 'BEGIN { exit !(n >= 98) }' \
-            || { echo "::error::coverage $pct is below the floor of 98% the README badge states"; exit 1; }
-      - name: what only the hand-written tests reach
-        run: |
-          go test -count=1 -run 'TestMachine|TestConcurrent|TestProperty|FuzzMachine' -coverprofile=generators.out .
-          go test -count=1 -coverprofile=everything.out .
-          go run scripts/generatorgap.go -floor 90 generators.out everything.out
-          # The gap report is only worth its floor if it reads a profile the
-          # way the toolchain does. It once keyed coverage blocks by line and
-          # merged the eighteen lines of di.go that carry more than one, which
-          # made a hook body look covered because its registration was.
-          want=$(go tool cover -func=generators.out | tail -1 | awk '{print $NF}')
-          got=$(go run scripts/generatorgap.go generators.out everything.out | grep -oE '[0-9]+\.[0-9]+%' | head -1)
-          if [ "$want" != "$got" ]; then
-            echo "::error::generatorgap reports $got where go tool cover reports $want"
-            exit 1
-          fi
+          go test -race -count=1 -skip '^(TestMachine|TestProperty|FuzzMachine)' -coverprofile=coverage.out ./...
+          sh scripts/uncovered.sh coverage.out
       - name: benchmarks compile and run
         working-directory: benchmarks
         run: |

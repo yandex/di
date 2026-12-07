@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
 type sealProbe struct{}
@@ -20,77 +20,73 @@ type sealProbe struct{}
 func TestSealDecidesAClaimedStart(t *testing.T) {
 	for _, stop := range []bool{true, false} {
 		t.Run(map[bool]string{true: "stopped", false: "reopened"}[stop], func(t *testing.T) {
-			var started atomic.Bool
-			s := New()
-			s.Provide(func(*Scope) *sealProbe { return &sealProbe{} }).
-				OnStart(func(context.Context, *sealProbe) error { started.Store(true); return nil })
-			if _, err := s.Resolve[*sealProbe](); err != nil {
-				t.Fatal(err)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				var started atomic.Bool
+				s := New()
+				s.Provide(func(*Scope) *sealProbe { return &sealProbe{} }).
+					OnStart(func(context.Context, *sealProbe) error { started.Store(true); return nil })
+				if _, err := s.Resolve[*sealProbe](); err != nil {
+					t.Fatal(err)
+				}
 
-			st := s.st
-			ch := make(chan struct{})
-			st.mu.Lock()
-			st.sealCh = ch
-			st.sealed.Store(true)
-			st.mu.Unlock()
-			before := st.drainGen.Load()
+				st := s.st
+				ch := make(chan struct{})
+				st.mu.Lock()
+				st.sealCh = ch
+				st.sealed.Store(true)
+				st.mu.Unlock()
+				before := st.drainGen.Load()
 
-			done := make(chan error, 1)
-			go func() { done <- s.Start(t.Context()) }()
-			for deadline := time.Now().Add(5 * time.Second); st.drainGen.Load() == before; time.Sleep(time.Millisecond) {
-				if time.Now().After(deadline) {
+				done := make(chan error, 1)
+				go func() { done <- s.Start(t.Context()) }()
+				synctest.Wait() // Start waits on the seal
+				if st.drainGen.Load() == before {
 					t.Fatal("Start never announced its start claim")
 				}
-			}
-			select {
-			case err := <-done:
-				t.Fatalf("Start returned while the seal was undecided: %v", err)
-			case <-time.After(50 * time.Millisecond):
-			}
+				select {
+				case err := <-done:
+					t.Fatalf("Start returned while the seal was undecided: %v", err)
+				default:
+				}
 
-			// Decide as seal does: stopped or not, then unsealed, then wake.
-			if stop {
-				st.stopped.Store(true)
-			}
-			st.mu.Lock()
-			st.sealed.Store(false)
-			st.sealCh = nil
-			st.mu.Unlock()
-			close(ch)
+				// Decide as seal does: stopped or not, then unsealed, then wake.
+				if stop {
+					st.stopped.Store(true)
+				}
+				st.mu.Lock()
+				st.sealed.Store(false)
+				st.sealCh = nil
+				st.mu.Unlock()
+				close(ch)
 
-			var err error
-			select {
-			case err = <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("Start never returned after the seal was decided")
-			}
-			in := st.reg.Load().index[key{t: reflect.TypeFor[*sealProbe]()}].single
-			st.mu.Lock()
-			ph := in.ph
-			st.mu.Unlock()
-			if stop {
-				if !errors.Is(err, ErrStopped) || started.Load() || ph != phaseBuilt {
-					t.Fatalf("Start: %v, started=%v, phase=%v; want ErrStopped, not started, built", err, started.Load(), ph)
+				err := <-done
+				in := st.reg.Load().index[key{t: reflect.TypeFor[*sealProbe]()}].single
+				st.mu.Lock()
+				ph := in.ph
+				st.mu.Unlock()
+				if stop {
+					if !errors.Is(err, ErrStopped) || started.Load() || ph != phaseBuilt {
+						t.Fatalf("Start: %v, started=%v, phase=%v; want ErrStopped, not started, built", err, started.Load(), ph)
+					}
+					// Undoing the claim left a built, settled instance, so refresh
+					// set ready. What refuses it from here on is the stopped scope:
+					// resolve checks before it waits, and await's warm path checks
+					// again for a scope that stops mid-resolution.
+					if !in.ready.Load() {
+						t.Fatal("the undone claim did not leave ready set")
+					}
+					if _, err := s.Resolve[*sealProbe](); !errors.Is(err, ErrStopped) {
+						t.Fatalf("Resolve after the refused start: %v, want ErrStopped", err)
+					}
+					return
 				}
-				// Undoing the claim left a built, settled instance, so refresh
-				// set ready. What refuses it from here on is the stopped scope:
-				// resolve checks before it waits, and await's warm path checks
-				// again for a scope that stops mid-resolution.
-				if !in.ready.Load() {
-					t.Fatal("the undone claim did not leave ready set")
+				if err != nil || !started.Load() || ph != phaseStarted {
+					t.Fatalf("Start: %v, started=%v, phase=%v; want nil, started, started", err, started.Load(), ph)
 				}
-				if _, err := s.Resolve[*sealProbe](); !errors.Is(err, ErrStopped) {
-					t.Fatalf("Resolve after the refused start: %v, want ErrStopped", err)
+				if err := s.Stop(t.Context()); err != nil {
+					t.Fatal(err)
 				}
-				return
-			}
-			if err != nil || !started.Load() || ph != phaseStarted {
-				t.Fatalf("Start: %v, started=%v, phase=%v; want nil, started, started", err, started.Load(), ph)
-			}
-			if err := s.Stop(t.Context()); err != nil {
-				t.Fatal(err)
-			}
+			})
 		})
 	}
 }

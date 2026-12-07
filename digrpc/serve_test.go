@@ -260,3 +260,27 @@ func TestServeASecondKey(t *testing.T) {
 		}
 	}
 }
+
+// brokenListener fails every Accept with err, which is not temporary.
+type brokenListener struct {
+	net.Listener
+	err error
+}
+
+func (l brokenListener) Accept() (net.Conn, error) { return nil, l.err }
+
+// Serving that stops with an error stops the application: a listener whose
+// Accept fails makes Serve return that error, and Run returns it.
+func TestServeFailureStopsRun(t *testing.T) {
+	app := di.New()
+	errAccept := errors.New("accept failed")
+	digrpc.Serve(app.Wire[*grpc.Server](func() *grpc.Server { return grpc.NewServer() }),
+		func(context.Context) (net.Listener, error) {
+			return brokenListener{bufconn.Listen(1 << 10), errAccept}, nil
+		})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := app.Run(ctx); !errors.Is(err, errAccept) || ctx.Err() != nil {
+		t.Fatalf("Run = %v (context %v), want the accept error", err, ctx.Err())
+	}
+}
