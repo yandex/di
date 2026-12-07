@@ -380,6 +380,15 @@ that depend on the request are declared once, in the root, as `Scoped()`:
 app.Wire[*User](func(r *http.Request) *User { return &User{Name: r.Header.Get("X-User")} }).Scoped()
 ```
 
+The `*http.Request` such a constructor gets is the one `Handle` serves, not
+the one the middleware was given. Middleware between the two hands on
+copies — auth and tracing put values in a copy's context, and `ServeMux`
+writes path values into the copy it routes — so the scope builds its request
+when first asked, and `Handle` points it at its own request first. A key
+serves one value per scope, so a request something resolved there before
+`Handle` ran stays the one it was, and a handler that reaches the scope
+through `di.FromContext` gets the request the middleware was given.
+
 For a server the container does not build, `dihttp.NewMiddleware(app)`
 makes the middleware outside it and `di.FromContext` reaches the scope by
 hand:

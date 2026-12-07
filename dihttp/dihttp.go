@@ -7,6 +7,20 @@
 // handler type from that scope and calls one of its methods. [Module]
 // registers the middleware as a service; [NewMiddleware] makes one directly.
 // [Serve] runs an *http.Server the container builds for as long as its scope.
+//
+// The *http.Request a request scope holds is the one Handle serves.
+// Middleware between the Middleware and the router hands on copies: auth and
+// tracing put values in a copy's context, and ServeMux writes path values into
+// the copy it is given. So the scope builds its *http.Request when it is first
+// resolved, and Handle points it at its own request before resolving H. A key
+// serves one value per scope and a resolved one cannot be replaced, which
+// leaves two cases where the scope holds an earlier request: one already
+// resolved there, by middleware that resolves a request-scoped service, stays
+// the one it was; and a handler that reaches the scope through
+// [di.FromContext] instead of Handle resolves the request the Middleware was
+// given. Handle points at whatever request it is handed: one made in-process
+// from a request's context and served through Handle, with no Middleware of
+// its own, becomes that scope's request if nothing has resolved one yet.
 package dihttp
 
 import (
@@ -15,6 +29,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync/atomic"
 
 	"golang.yandex/di"
 )
@@ -22,9 +37,9 @@ import (
 // Middleware gives every request its own child scope of the application
 // scope: the *http.Request is registered in it, the scope is attached to the
 // request context, and it is stopped and detached when the handler returns.
-// Stop failures reach the application scope's observers as EventStop with Err
-// set. It has the usual middleware shape, so it wraps a handler directly or
-// goes into a router's Use.
+// A hook that fails as it stops reaches the application scope's observers as
+// an EventDrain or EventStop with Err set. It has the usual middleware shape,
+// so it wraps a handler directly or goes into a router's Use.
 type Middleware func(http.Handler) http.Handler
 
 // Module registers a Middleware over the scope it is applied to, so that a
@@ -47,12 +62,12 @@ func NewMiddleware(s *di.Scope) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			req := s.Child("request")
-			// The handler and the constructors must see one *http.Request:
-			// routers write path values and the matched pattern into the
-			// request they are given, so a copy registered here would miss
-			// them.
-			r = r.WithContext(di.WithScope(r.Context(), req))
-			req.Value(r)
+			served := new(atomic.Pointer[http.Request])
+			r = r.WithContext(context.WithValue(di.WithScope(r.Context(), req), nextRequest{}, served))
+			served.Store(r)
+			// A constructor, not a Value: the request is read when first
+			// resolved, so Handle can still point it at the request it serves.
+			req.Wire[*http.Request](served.Load)
 			defer func() { _ = req.Stop(context.WithoutCancel(r.Context())) }()
 			next.ServeHTTP(w, r)
 		})
@@ -65,9 +80,12 @@ func NewMiddleware(s *di.Scope) Middleware {
 //	mux.Handle("GET /users/{id}", dihttp.Handle((*Users).Show))
 //
 // H is a service like any other: declared Scoped when it needs the request,
-// and once for the application when it does not. A wiring failure at request
-// time panics with the error, which net/http recovers and logs with the
-// request; Validate at startup is what keeps that from happening.
+// and once for the application when it does not. Before resolving H, Handle
+// points the scope's *http.Request at the request it serves, so H's
+// constructors see what middleware between the Middleware and the router
+// added (see the package doc for when they cannot). A wiring failure at
+// request time panics with the error, which net/http recovers and logs with
+// the request; Validate at startup is what keeps that from happening.
 func Handle[H any](method func(H, http.ResponseWriter, *http.Request)) http.Handler {
 	return HandleFunc(method)
 }
@@ -83,7 +101,20 @@ func HandleFunc[H any](method func(H, http.ResponseWriter, *http.Request)) http.
 		if !ok {
 			panic("dihttp: no request scope on the context; is the Middleware above this handler?")
 		}
+		pointRequest(r)
 		method(req.Get[H](), w, r)
+	}
+}
+
+// nextRequest keys the *http.Request a request scope serves once it is first
+// resolved.
+type nextRequest struct{}
+
+// pointRequest makes r the request its request scope serves, unless that
+// scope has resolved its request already.
+func pointRequest(r *http.Request) {
+	if next, ok := r.Context().Value(nextRequest{}).(*atomic.Pointer[http.Request]); ok {
+		next.Store(r)
 	}
 }
 
