@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -130,6 +131,142 @@ func TestRegisterResolvesAfterTheInterceptors(t *testing.T) {
 	want := []string{"interceptor /grpc.health.v1.Health/Check", "build", "check by ada"}
 	if strings.Join(log, ",") != strings.Join(want, ",") {
 		t.Errorf("log %q, want %q", log, want)
+	}
+}
+
+// A stream interceptor is handed the server as an argument: nil, as a unary
+// one finds it in its info, since the service does not exist yet.
+// (pre-1.0 review)
+func TestRegisterHandsStreamInterceptorsNoServer(t *testing.T) {
+	var servers []any
+	seen := func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+		servers = append(servers, srv)
+		return h(srv, ss)
+	}
+	var log []string
+	client := serve(t, &log, grpc.ChainStreamInterceptor(seen))
+	w, err := client.Watch(as(t, "ada"), &grpc_health_v1.HealthCheckRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 1 || servers[0] != nil {
+		t.Errorf("stream interceptor saw %#v, want one nil server", servers)
+	}
+}
+
+// checking is a registrar that, like grpchan's HandlerMap, checks the
+// implementation's type itself and so cannot take nil.
+type checking struct{ impl any }
+
+func (c *checking) RegisterService(desc *grpc.ServiceDesc, impl any) {
+	if !reflect.TypeOf(impl).Implements(reflect.TypeOf(desc.HandlerType).Elem()) {
+		panic("not an implementation")
+	}
+	c.impl = impl
+}
+
+// Only a *grpc.Server, which documents nil as its own, is given no
+// implementation; another registrar is given a zero H. (pre-1.0 review)
+func TestRegisterGivesAnotherRegistrarAnImplementation(t *testing.T) {
+	var c checking
+	digrpc.Register[*health](&c, &grpc_health_v1.Health_ServiceDesc)
+	if _, ok := c.impl.(*health); !ok {
+		t.Errorf("registrar given %#v, want a *health", c.impl)
+	}
+}
+
+// A call scope declares its *Call, so Validate run there does not list it as
+// unchecked. (pre-1.0 review)
+func TestCallScopeDeclaresItsCall(t *testing.T) {
+	app := di.Test(t)
+	var v di.Validation
+	handler := func(ctx context.Context, req any) (any, error) {
+		s, _ := di.FromContext(ctx)
+		v = s.Validate()
+		return req, nil
+	}
+	if _, err := digrpc.New(app).Unary(t.Context(), nil, &grpc.UnaryServerInfo{FullMethod: "/pkg.Svc/Method"}, handler); err != nil {
+		t.Fatal(err)
+	}
+	if v.Err() != nil || len(v.Unchecked) != 0 {
+		t.Errorf("a call scope validated to %+v, want nothing to report", v)
+	}
+}
+
+type tagKey struct{}
+
+// tagUnary and tagStream are interceptors of the usual shape: each hands on
+// a context with a value in it, as auth and tracing interceptors do.
+func tagUnary(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+	return h(context.WithValue(ctx, tagKey{}, "ada"), req)
+}
+
+func tagStream(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+	return h(srv, fakeStream{ServerStream: ss, ctx: context.WithValue(ss.Context(), tagKey{}, "bob")})
+}
+
+// tagged serves health through Register with the given interceptors after
+// the digrpc ones, built from a caller that reads the tag off *Call.
+func tagged(t *testing.T, tags *[]any, opts ...grpc.ServerOption) grpc_health_v1.HealthClient {
+	t.Helper()
+	app := di.Test(t)
+	app.Use(digrpc.Module)
+	app.Wire[*caller](func(c *digrpc.Call) *caller {
+		*tags = append(*tags, c.Context.Value(tagKey{}))
+		return &caller{c.Method}
+	}).Scoped()
+	var log []string
+	app.Wire[*health](func(c *caller) *health { return &health{caller: c, log: &log} }).Scoped()
+	app.Wire[*grpc.Server](func(ic digrpc.Interceptor) *grpc.Server {
+		srv := grpc.NewServer(append(ic.Options(), opts...)...)
+		digrpc.Register[*health](srv, &grpc_health_v1.Health_ServiceDesc)
+		return srv
+	})
+	return grpc_health_v1.NewHealthClient(dial(t, app.Get[*grpc.Server]()))
+}
+
+func checkAndWatch(t *testing.T, client grpc_health_v1.HealthClient) {
+	t.Helper()
+	if _, err := client.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := client.Watch(t.Context(), &grpc_health_v1.HealthCheckRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Recv(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What an interceptor between the digrpc one and the handler adds to the
+// context is in the *Call the service is built from. (pre-1.0 review)
+func TestRegisterBuildsFromTheHandlersContext(t *testing.T) {
+	var tags []any
+	checkAndWatch(t, tagged(t, &tags, grpc.ChainUnaryInterceptor(tagUnary), grpc.ChainStreamInterceptor(tagStream)))
+	if !slices.Equal(tags, []any{"ada", "bob"}) {
+		t.Errorf("constructors saw %v, want the tags the interceptors added: [ada bob]", tags)
+	}
+}
+
+// A *Call resolved in the call's scope before the handler runs is the one the
+// scope keeps: a key serves one value per scope. (pre-1.0 review)
+func TestRegisterKeepsACallResolvedBeforeIt(t *testing.T) {
+	early := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		s, _ := di.FromContext(ctx)
+		s.Get[*digrpc.Call]()
+		return h(ctx, req)
+	}
+	var tags []any
+	client := tagged(t, &tags, grpc.ChainUnaryInterceptor(early, tagUnary))
+	if _, err := client.Check(t.Context(), &grpc_health_v1.HealthCheckRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(tags, []any{nil}) {
+		t.Errorf("constructor saw %v, want the context the early interceptor resolved the call with: [<nil>]", tags)
 	}
 }
 

@@ -407,8 +407,9 @@ Its `Interceptor` opens a scope per call holding a `*digrpc.Call`, the method
 and the incoming context, and `Module` provides it. `digrpc.Register[*Users](srv, &pb.Users_ServiceDesc)`
 serves a generated service with an implementation resolved from that scope,
 so the implementation is a service like a handler type under `dihttp.Handle`:
-`Scoped()` when it takes the call, built after the interceptors have run, and
-a constructor's status error is the call's. `digrpc.Serve(b, listen)` runs
+`Scoped()` when it takes the call, built after the interceptors have run
+from a `*digrpc.Call` holding the context the handler is called with, and a
+constructor's status error is the call's. `digrpc.Serve(b, listen)` runs
 the server as `dihttp.Serve` does, on the listener `listen` returns, with
 `GracefulStop` as the drain hook.
 
