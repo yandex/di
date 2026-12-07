@@ -95,7 +95,7 @@
 // service whose start step has finished. A cycle is reported as [ErrCycle]
 // even when the two halves are being built concurrently.
 //
-// Four re-entrancy limits apply. A constructor resolves through the Scope it
+// Five re-entrancy limits apply. A constructor resolves through the Scope it
 // is handed, never one it captured: a resolution through a captured Scope is a
 // new top-level one, so nothing records the dependency, a cycle through it
 // waits for ever instead of being reported, and Get panics as it does at top
@@ -106,7 +106,9 @@
 // being started: the hook already holds the value, and waiting for itself
 // cannot make progress. And no hook may call [Scope.Stop] on its own scope or
 // an ancestor, because Stop waits for the very step the hook is running; call
-// [Scope.Shutdown], which does not wait for the stop.
+// [Scope.Shutdown], which does not wait for the stop. Last, an observer must
+// not resolve from the container: it runs inside the step it reports, which
+// may be part of the very build the resolution would wait on.
 package di
 
 import (
@@ -274,9 +276,10 @@ func moduleName(m Module) string {
 // Observe registers fn to receive lifecycle events from this scope and every
 // scope under it. Use it for logging and metrics.
 //
-// fn runs on the goroutine that ran the step, once the step has settled, so it
-// may resolve from the container, but the step's caller waits for it. A panic
-// in fn is recovered and dropped: the step it reports has already happened.
+// fn runs on the goroutine that ran the step, which waits for it, so it must
+// not resolve from the container: the step may be part of a build the
+// resolution would wait on. A panic in fn is recovered and dropped, since the
+// step it reports has already happened.
 func (s *Scope) Observe(fn func(Event)) {
 	s.st.mu.Lock()
 	defer s.st.mu.Unlock()
@@ -288,15 +291,13 @@ func (s *Scope) Observe(fn func(Event)) {
 	s.st.observers.Store(&obs)
 }
 
-// emit delivers each event to the observers of st and its ancestors. It takes
-// no lock: every build in every request scope reports through the root.
-func (st *state) emit(evs ...Event) {
-	for _, ev := range evs {
-		for o := st; o != nil; o = o.parent {
-			if p := o.observers.Load(); p != nil {
-				for _, fn := range *p {
-					observe(fn, ev)
-				}
+// emit delivers ev to the observers of st and its ancestors. It takes no
+// lock: every build in every request scope reports through the root.
+func (st *state) emit(ev Event) {
+	for ; st != nil; st = st.parent {
+		if p := st.observers.Load(); p != nil {
+			for _, fn := range *p {
+				observe(fn, ev)
 			}
 		}
 	}
@@ -309,19 +310,14 @@ func observe(fn func(Event), ev Event) {
 	fn(ev)
 }
 
-// event describes one lifecycle step of b, owned by this scope, that began at
-// t0 and ended with err.
-func (st *state) event(kind EventKind, b *binding, t0 time.Time, err error) Event {
-	return Event{
+// report emits the event for one lifecycle step of b, owned by this scope,
+// that began at t0 and ended with err.
+func (st *state) report(kind EventKind, b *binding, t0 time.Time, err error) {
+	st.emit(Event{
 		Kind: kind, Service: b.key.String(), Name: b.key.t.String(), Package: b.key.pkgPath(),
 		Scope: st.name, Site: b.site, Module: b.module,
 		Duration: time.Since(t0), Err: err,
-	}
-}
-
-// report emits the event for one lifecycle step of b; see event.
-func (st *state) report(kind EventKind, b *binding, t0 time.Time, err error) {
-	st.emit(st.event(kind, b, t0, err))
+	})
 }
 
 // TB is the subset of testing.TB that Test needs.

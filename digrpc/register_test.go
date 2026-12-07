@@ -169,7 +169,8 @@ func (c *checking) RegisterService(desc *grpc.ServiceDesc, impl any) {
 }
 
 // Only a *grpc.Server, which documents nil as its own, is given no
-// implementation; another registrar is given a zero H. (pre-1.0 review)
+// implementation; another registrar is given a zero H. It passed before the
+// change too; it pins the split. (pre-1.0 review)
 func TestRegisterGivesAnotherRegistrarAnImplementation(t *testing.T) {
 	var c checking
 	digrpc.Register[*health](&c, &grpc_health_v1.Health_ServiceDesc)
@@ -179,7 +180,8 @@ func TestRegisterGivesAnotherRegistrarAnImplementation(t *testing.T) {
 }
 
 // A call scope declares its *Call, so Validate run there does not list it as
-// unchecked. (pre-1.0 review)
+// unchecked. It passed before the change too, when the call was a Value; it
+// pins the declared registration that replaced it. (pre-1.0 review)
 func TestCallScopeDeclaresItsCall(t *testing.T) {
 	app := di.Test(t)
 	var v di.Validation
@@ -253,7 +255,8 @@ func TestRegisterBuildsFromTheHandlersContext(t *testing.T) {
 }
 
 // A *Call resolved in the call's scope before the handler runs is the one the
-// scope keeps: a key serves one value per scope. (pre-1.0 review)
+// scope keeps: a key serves one value per scope. It passed before the change
+// too; it pins the documented limit. (pre-1.0 review)
 func TestRegisterKeepsACallResolvedBeforeIt(t *testing.T) {
 	early := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
 		s, _ := di.FromContext(ctx)

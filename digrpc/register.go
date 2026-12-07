@@ -29,7 +29,10 @@ import (
 // Interceptors see no server, since the implementation does not exist yet
 // when they run: a nil Server in a unary call's info, and on a *grpc.Server a
 // nil srv in a stream's; another registrar is given a zero H, which it may
-// check and hand on. Register panics when H does not implement the service.
+// check and hand on. A zero H is nil when H is an interface, so a registrar
+// that inspects what it is given, as grpchan's HandlerMap does, needs H to
+// be the concrete type. Register panics when H does not implement the
+// service.
 func Register[H any](srv grpc.ServiceRegistrar, desc *grpc.ServiceDesc) {
 	t := reflect.TypeFor[H]()
 	iface := reflect.TypeOf(desc.HandlerType).Elem()

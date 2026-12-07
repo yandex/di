@@ -39,12 +39,14 @@ below says plainly whether an upgrade can break a caller.
 - `Run` lets a second signal during the start cancel the start's context, as
   one during the stop cancels the stop's. Both used to be held until the
   start finished, so a start hook waiting on its context kept the process
-  alive for up to `StartTimeout`, or for good with `StartTimeout(0)`.
-- Observers see a build or start once the step has settled, so an observer
-  may resolve the service it is told about; that used to deadlock. A panic in
-  an observer is recovered and dropped: it used to escape the step, leaving
-  later `Stop` calls waiting for ever, a start step unsettled, or a value
-  served that was never started or stopped.
+  alive for up to `StartTimeout`, or for good with `StartTimeout(0)`. Under
+  `StartTimeout(0)` the start hooks' context now ends with the start, as it
+  always did under a bound; keep `Scope.Context` for work that outlives it.
+- A panic in an observer is recovered and dropped. It used to escape the
+  step it reported, leaving later `Stop` calls waiting for ever, a start step
+  unsettled, or a value served that was never started or stopped. An
+  observer must not resolve from the container, which the package doc now
+  lists among the re-entrancy limits.
 - `dislog` logs `service=*rand.Rand` for `math/rand/v2`'s `Rand`, from
   `Event.Name`, where it shortened the import path to `*v2.Rand`.
 - A start failure reads `di: starting *app.DB (provided at wire.go:12): …`
@@ -87,9 +89,10 @@ below says plainly whether an upgrade can break a caller.
   past `Run`'s return, and a child the parent had drained was blamed. A
   finished step now wins.
 - A build undone because its scope stopped while the constructor ran got
-  `Stop`'s own context for its `OnStop`, which `Run` cancels as `Stop`
-  returns. Like every release deferred past `Stop`, it now runs with the
-  deadline dropped.
+  `Stop`'s own context for its `OnStop` even after `Run` had cancelled it as
+  `Stop` returned. Once that context has ended, the release now finishes on
+  a goroutine of its own with the deadline dropped, as an impatient `Stop`'s
+  does.
 - A hook or constructor that panicked with an error, as `Get` does at top
   level, failed with the error formatted into a string, so `errors.Is(err,
   di.ErrNotProvided)` was false. The chain is kept.

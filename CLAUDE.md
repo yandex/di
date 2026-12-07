@@ -333,7 +333,7 @@ parameter **by type** — `Optional[T]` to a `T`, `AllOf[T]` to a `[]T` — so
 parameter order stays the constructor's business, and it rejects a `Need` that
 matches nothing, a parameter described twice, and `Needs` on a binding `Wire`
 or `Wrap` did not register. `binding.declares`, set by those two, is the one
-test for a declared binding; a nil `wants` only means no parameters. A result
+test for a declared binding, rather than whether `wants` is nil. A result
 merely assignable to `T` is accepted. Every
 registration method calls `register` directly, because `callsite` skips the two
 frames `register` tells it to — `TestRegistrationSiteNamesTheCaller` guards that
@@ -491,7 +491,9 @@ of that predicate, shared by the drain and stop steps.
   nothing beyond `context.Canceled` (`onlyCancellation` walks the error tree;
   `errors.Is` matched `errors.Join(ctx.Err(), failure)` and dropped the failure
   with it, #35). Letting a panic escape `Stop` leaves `stopOnce` claimed and
-  never settled — a hang for every later `Stop`.
+  never settled — a hang for every later `Stop`. Observers are user code
+  too: `emit` calls each through `observe`, which drops a panic, since the
+  step it reports has happened and has state to settle after the call.
 - Nothing in the teardown path may run a user hook against a value another hook
   still holds: `OnStop` after `OnDrain`, `OnStop` after a `Go` worker (deferred
   to `release` when `ctx` expires), and a parent's hooks after a
@@ -769,7 +771,9 @@ reverse: caught by the fuzzer in 0.06s, missed by 400 seeded sequences).
   produced a false failure report.
 - **A teardown finishes after `Stop` returns only when `Stop`'s context expired**
   (waiting for a worker, a start step or a drain hook), plus the one undoing a
-  build that completed after the scope stopped. The deadline bounds how long
+  build that completed after the scope stopped (`undo`: on the resolving
+  goroutine within `Stop`'s context, on its own once that has ended). The
+  deadline bounds how long
   `Stop` waits, never whether the release is owed; the handoff goroutine
   re-enters `stopIfNeeded` with `context.WithoutCancel`, so it cannot recurse.
   Any ordering oracle must model these.

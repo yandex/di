@@ -145,7 +145,7 @@ everything under it resolves with `di.ErrStopped`.
 
 `Stop` is safe to call twice or concurrently: later calls wait for the first
 and report its result. So a hook must not call `Stop` on its own scope or an
-ancestor; it calls `Shutdown`, which never blocks.
+ancestor; it calls `Shutdown`, which does not wait for the stop.
 
 `OnStart` returns when the service is ready. A server binds its listener in
 the hook, so a busy port fails `Start`, and serves in a goroutine.

@@ -61,10 +61,10 @@ func (s *Scope) Validate(stubs ...Stub) Validation {
 		for _, b := range st.live() {
 			switch {
 			case b.isValue:
-			case !b.declares:
-				v.out.Unchecked = append(v.out.Unchecked, fmt.Sprintf("%s (provided at %s)", b.key, b.where()))
 			case b.scoped && !s.st.resolves(b, st):
 				// A Scoped registration this scope shadows is never built here.
+			case !b.declares:
+				v.out.Unchecked = append(v.out.Unchecked, fmt.Sprintf("%s (provided at %s)", b.key, b.where()))
 			case b.scoped:
 				v.walk(b, s.st, lenient, nil)
 			default:

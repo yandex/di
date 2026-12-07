@@ -240,7 +240,10 @@ func panicError(rec any) error {
 func (in *instance) start(ctx context.Context, owner *state) error {
 	b := in.b
 	if b.onStart != nil {
-		if err := callHook(inHook(ctx, owner), b.onStart, in.value); err != nil {
+		t0 := time.Now()
+		err := callHook(inHook(ctx, owner), b.onStart, in.value)
+		owner.report(EventStart, b, t0, err)
+		if err != nil {
 			return err
 		}
 	}
@@ -286,15 +289,9 @@ func (in *instance) claimStart(owner *state) bool {
 // the phase, releasing whoever waits for it. Only a hook that returned has
 // started its service: a panic is a failed start, as for a constructor. The
 // failure is recorded on the instance as well as returned, so a resolution
-// that waited reports it too. The step's event is returned rather than
-// emitted, for the caller to emit once nothing waits on the instance.
-func (in *instance) startClaimed(ctx context.Context, owner *state) ([]Event, error) {
-	t0 := time.Now()
+// that waited reports it too.
+func (in *instance) startClaimed(ctx context.Context, owner *state) error {
 	err := in.start(ctx, owner)
-	var evs []Event
-	if in.b.onStart != nil {
-		evs = append(evs, owner.event(EventStart, in.b, t0, err))
-	}
 	owner.mu.Lock()
 	if err == nil {
 		in.ph = phaseStarted
@@ -308,7 +305,7 @@ func (in *instance) startClaimed(ctx context.Context, owner *state) ([]Event, er
 	in.refresh()
 	wake(in.startingCh)
 	owner.mu.Unlock()
-	return evs, err
+	return err
 }
 
 // paired reports whether the instance's OnStop has an OnStart to pair with:
@@ -565,9 +562,7 @@ func (s *Scope) start(ctx, phase context.Context, rollback func() error) (err er
 		if !in.gateStart(owner) {
 			continue // the scope sealed and stopped first; claimNext now says so
 		}
-		evs, err := in.startClaimed(phase, owner)
-		owner.emit(evs...)
-		if err != nil {
+		if err := in.startClaimed(phase, owner); err != nil {
 			return errors.Join(err, rollback())
 		}
 	}

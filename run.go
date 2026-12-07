@@ -111,13 +111,10 @@ func (s *Scope) Run(ctx context.Context, opts ...RunOption) error {
 
 	startCtx, cancelStart := cfg.startContext(ctx)
 	defer cancelStart() // a configuration rejection unwinds past the call below
-	// The first signal waits for the start; a second, from then on, ends it.
-	forceStart := context.AfterFunc(sigCtx, func() {
-		forced, unregister := signal.NotifyContext(startCtx, exitSignals...)
-		context.AfterFunc(forced, func() { unregister(); cancelStart() })
-	})
+	// The first signal waits for the start to finish; a second ends it.
+	stopForcing := onSecondSignal(cancelStart)
 	err := s.start(ctx, startCtx, stop)
-	forceStart()
+	stopForcing()
 	cancelStart() // the phase is over; the scope keeps ctx, not startCtx
 	if err != nil {
 		// The rollback runs the hooks, so a worker can die and publish its
@@ -133,6 +130,32 @@ func (s *Scope) Run(ctx context.Context, opts ...RunOption) error {
 	stopErr := stop()
 	// Read after the stop: a worker that died during it publishes then.
 	return joinCause(stopErr, s.publishedCause())
+}
+
+// onSecondSignal calls force when a second exit signal arrives, counting from
+// now, until the returned function stops it listening. It is registered up
+// front, so two signals in quick succession are both counted.
+func onSecondSignal(force func()) (stop func()) {
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, exitSignals...)
+	done := make(chan struct{})
+	go func() {
+		for n := 0; ; {
+			select {
+			case <-sigs:
+				if n++; n == 2 {
+					force()
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() {
+		signal.Stop(sigs)
+		close(done)
+	}
 }
 
 // publishedCause reports the failure Shutdown recorded, without waiting for

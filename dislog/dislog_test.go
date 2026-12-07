@@ -57,6 +57,11 @@ func TestNewEventShapes(t *testing.T) {
 			want: `level=INFO msg=build service=*mail.Mailer pkg=github.com/acme/app/internal/mail scope=root duration=1ms`,
 		},
 		{
+			name: "an event without a Name is logged by its Service",
+			ev:   di.Event{Kind: di.EventBuild, Service: "*app.DB", Scope: "root", Duration: time.Millisecond},
+			want: `level=INFO msg=build service=*app.DB scope=root duration=1ms`,
+		},
+		{
 			name: "a key with no package keeps its whole name and gets no pkg",
 			ev:   di.Event{Kind: di.EventBuild, Service: "[]uint8", Name: "[]uint8", Scope: "root", Duration: time.Millisecond},
 			want: `level=INFO msg=build service=[]uint8 scope=root duration=1ms`,

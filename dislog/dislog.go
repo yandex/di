@@ -11,6 +11,7 @@
 package dislog
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 
@@ -45,7 +46,7 @@ func New(l *slog.Logger, opts ...Option) func(di.Event) {
 		}
 		attrs := make([]slog.Attr, 0, 7)
 		if ev.Service != "" { // a shutdown names no service
-			attrs = append(attrs, slog.String("service", ev.Name))
+			attrs = append(attrs, slog.String("service", cmp.Or(ev.Name, ev.Service)))
 			if ev.Package != "" {
 				attrs = append(attrs, slog.String("pkg", ev.Package))
 			}

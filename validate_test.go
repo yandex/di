@@ -415,6 +415,14 @@ func TestValidateSkipsAScopedRegistrationThisScopeShadows(t *testing.T) {
 		t.Fatalf("from the root, which resolves it, *valGap is owed: %v", v.Owed)
 	}
 
+	closure := di.New()
+	closure.Provide(func(*di.Scope) *valUser { return nil }).Scoped()
+	shadowing := closure.Child("request")
+	shadowing.Wire[*valUser](func() *valUser { return nil }).Scoped()
+	if v := shadowing.Validate(); len(v.Unchecked) != 0 {
+		t.Fatalf("a shadowed closure is never built here, so nothing is unchecked: %v", v.Unchecked)
+	}
+
 	wrapped := app.Child("wrapped")
 	wrapped.Wrap[*valUser](func(u *valUser) *valUser { return u })
 	if err := wrapped.Validate(di.Provided[*valReq]()).Err(); !strings.Contains(fmt.Sprint(err), "valGap") {
@@ -472,7 +480,8 @@ func TestValidateScopedLinesNameTheModule(t *testing.T) {
 
 // A constructor without parameters declares that it needs nothing, so it is
 // checked rather than listed as unchecked, and a Need matches none of its
-// parameters. (pre-1.0 review)
+// parameters. It passed before binding.declares too, since params never
+// returned nil; it pins what the flag now decides. (pre-1.0 review)
 func TestValidateZeroArityConstructorsAreDeclared(t *testing.T) {
 	s := di.New()
 	s.Wire[*valDB](func() *valDB { return &valDB{} })

@@ -575,35 +575,24 @@ func (in *instance) fail(holder *state, err error) {
 
 // materialise builds an instance, once. A failure is recorded on the instance
 // rather than unwound, so every later resolution reports it identically, and
-// the instance is settled on the way out whatever happened. Its events are
-// emitted after that, so an observer resolving it does not wait on itself.
+// the instance is settled on the way out whatever happened.
 func (s *Scope) materialise(in *instance, holder *state) {
-	var evs []Event
-	defer func() {
-		in.settle(holder)
-		holder.emit(evs...)
-	}()
-	t0 := time.Now()
-	err := s.construct(in, holder)
-	evs = append(evs, holder.event(EventBuild, in.b, t0, err))
-	switch {
+	defer in.settle(holder)
+	switch err := s.construct(in, holder); {
 	case err != nil:
 		in.fail(holder, err)
 	case in.publish(holder):
-		evs = append(evs, in.startIfRunning(holder)...)
+		in.startIfRunning(holder)
 	default:
-		// No resolution can wait on an instance of a stopped scope, so the
-		// build is reported now, before the undo's stop.
-		holder.emit(evs...)
-		evs = nil
 		in.undo(holder)
 	}
 }
 
 // construct runs the constructor, turning a panic or an abort from a nested
-// resolution into an error.
+// resolution into an error, and reports the attempt to observers either way.
 func (s *Scope) construct(in *instance, holder *state) (err error) {
 	b := in.b
+	t0 := time.Now()
 	defer func() {
 		if rec := recover(); rec != nil {
 			cause := panicError(rec)
@@ -612,6 +601,7 @@ func (s *Scope) construct(in *instance, holder *state) (err error) {
 			}
 			err = fmt.Errorf("di: building %s (provided at %s): %w", b.key, b.where(), cause)
 		}
+		holder.report(EventBuild, b, t0, err)
 	}()
 	in.value = b.build(&Scope{st: holder, r: s.r, module: b.module})
 	return nil
@@ -634,25 +624,29 @@ func (in *instance) publish(owner *state) bool {
 // undo tears down a build that publish found its scope stopped for, and
 // reports it as ErrStopped. When only announce saw the stop, the instance is
 // on the stop list too and teardown may reach it as well; the phase machine
-// lets one of the two run OnStop. The deadline is dropped, as for every
-// release deferred past Stop, since Stop may have returned.
+// lets one of the two run OnStop. Stop's context bounds the wait; once it has
+// ended, the release finishes on a goroutine of its own with the spent
+// deadline dropped, as an impatient Stop's does.
 func (in *instance) undo(owner *state) {
-	ctx := context.WithoutCancel(owner.stopContext())
-	err := errors.Join(fmt.Errorf("di: %s: %w", in.b.key, ErrStopped), in.stopIfNeeded(ctx, owner))
+	err := fmt.Errorf("di: %s: %w", in.b.key, ErrStopped)
+	if ctx := owner.stopContext(); ctx.Err() == nil {
+		err = errors.Join(err, in.stopIfNeeded(ctx, owner))
+	} else {
+		go func() { _ = in.stopIfNeeded(context.WithoutCancel(ctx), owner) }()
+	}
 	owner.mu.Lock()
 	in.err = err
 	in.refresh()
 	owner.mu.Unlock()
 }
 
-// startIfRunning runs the start step when the scope is already running, and
-// returns its event. publish precedes the read of running, and Start sets
+// startIfRunning runs the start step when the scope is already running.
+// publish precedes the read of running, and Start sets
 // running before its claimNext loop, so either this starts the instance or
 // that loop finds it.
-func (in *instance) startIfRunning(owner *state) []Event {
-	var evs []Event
+func (in *instance) startIfRunning(owner *state) {
 	if sctx, running := owner.runContext(); running && in.claimStart(owner) && in.gateStart(owner) {
-		evs, _ = in.startClaimed(sctx, owner)
+		_ = in.startClaimed(sctx, owner)
 	}
 	stopped := owner.isStopped()
 	owner.mu.Lock()
@@ -662,7 +656,6 @@ func (in *instance) startIfRunning(owner *state) []Event {
 		in.refresh()
 	}
 	owner.mu.Unlock()
-	return evs
 }
 
 // Get resolves T. Inside a constructor, failure unwinds to the enclosing

@@ -74,7 +74,9 @@ func TestHandleBuildsFromTheRequestItServes(t *testing.T) {
 }
 
 // The request scope declares its *http.Request, so Validate run there checks
-// everything and lists nothing as unchecked. (pre-1.0 review)
+// everything and lists nothing as unchecked. It passed before the change too,
+// when the request was a Value; it pins the declared registration that
+// replaced it. (pre-1.0 review)
 func TestRequestScopeDeclaresItsRequest(t *testing.T) {
 	app := requestApp(t)
 	var v di.Validation
@@ -89,7 +91,8 @@ func TestRequestScopeDeclaresItsRequest(t *testing.T) {
 }
 
 // A request resolved in the scope before Handle runs is the one the scope
-// keeps: a key serves one value per scope. (pre-1.0 review)
+// keeps: a key serves one value per scope. It passed before the change too;
+// it pins the documented limit. (pre-1.0 review)
 func TestHandleKeepsARequestResolvedBeforeIt(t *testing.T) {
 	app := requestApp(t)
 	mux := http.NewServeMux()

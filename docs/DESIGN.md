@@ -401,9 +401,9 @@ never left half done.
   closure calling `All` or `Maybe` takes the whole constructor out of it.
 - **Events, as things happen.** Observers see a `build`, `start`, `drain` and
   `stop` event per instance, with site, duration and error, and a `shutdown`
-  event with its cause. A build or start is reported once it has settled, so
-  an observer may resolve the very service it is told about; a panic in an
-  observer is dropped, since the step it reports has already happened.
+  event with its cause. An observer runs inside the step it reports, so it
+  must not resolve from the container; a panic in one is dropped, since the
+  step has already happened.
 - **The module a registration came from.** `Use` labels each registration
   with its module. Error messages name it when two modules collide, and
   `Modules` groups by it. It is derived from the declarations above, so there
@@ -448,7 +448,7 @@ returns only a service whose `OnStart` has finished. Three re-entrancy limits:
 in a goroutine a constructor started, use `Resolve` rather than `Get`; an
 `OnStart` hook must not resolve a service that depends on the one being
 started; and no hook may call `Stop` on its own scope or an ancestor. Each
-would be a wait on itself. `Shutdown` never blocks.
+would be a wait on itself. `Shutdown` does not wait for the stop.
 
 **Closures are unchecked.** A `Provide` closure's dependencies are known only
 once it runs, so a missing dependency of a lazy closure surfaces on first

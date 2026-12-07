@@ -99,8 +99,9 @@ func (b *binding) validate() {
 
 // Binding is the typed handle returned by Provide, Value, Wire and Wrap. Its
 // methods refine the registration; they must be called before the scope
-// commits its registrations, which its first resolution, Start, Validate,
-// Explain or Modules does, and each hook at most once.
+// commits its registrations, which the first thing to read them does: a
+// resolution through the scope or below it, Start, Validate, Explain or
+// Modules. Each hook may be set once.
 type Binding[T any] struct {
 	s *Scope
 	b *binding
@@ -619,7 +620,7 @@ func (b Binding[T]) edit(f func(*binding)) Binding[T] {
 	b.s.st.mu.Lock()
 	defer b.s.st.mu.Unlock()
 	if b.s.st.reg.Load() != emptyRegistry && !slices.Contains(b.s.st.pending, b.b) {
-		panic(fmt.Sprintf("di: %s (provided at %s) modified after scope %s committed its registrations, which its first resolution, Start, Validate, Explain or Modules does",
+		panic(fmt.Sprintf("di: %s (provided at %s) modified after scope %s committed its registrations: refine a binding before anything resolves through the scope or reads its registrations",
 			b.b.key, b.b.where(), b.s.st.name))
 	}
 	f(b.b)
