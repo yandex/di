@@ -28,6 +28,11 @@
 // list it as unchecked, and [Scope.Explain] can show what it needed only
 // after it has been built.
 //
+// For constructors that do I/O, [Scope.WireContext] and [Scope.ProvideContext]
+// pass an initialization context first. They share startup's deadline with
+// [Binding.OnStart] hooks. A hook can include a dynamic dependency in that
+// deadline by resolving it with [Scope.ResolveContext].
+//
 // # Lifetimes
 //
 // A binding is a singleton by default, cached in the scope that registered
@@ -35,7 +40,7 @@
 // so it can see that scope's values, which is how request-scoped services are
 // declared once in the root. [Binding.Group] and [Scope.All] handle groups,
 // and [Scope.Maybe] resolves an optional dependency from inside a closure.
-// [Binding.Needs] says that a parameter of a Wire constructor is one of those
+// [Binding.Needs] says that a declared parameter is one of those
 // two — [AllOf] for a []T holding the group for T, [Optional] for a T that may
 // go unprovided — so a constructor that takes either is still a plain function
 // and its dependencies are still declared. An interface is served by a
@@ -98,8 +103,8 @@
 // Five re-entrancy limits apply. A constructor resolves through the Scope it
 // is handed, never one it captured: a resolution through a captured Scope is a
 // new top-level one, so nothing records the dependency, a cycle through it
-// waits for ever instead of being reported, and Get panics as it does at top
-// level. A goroutine started by a constructor must use [Scope.Resolve] rather
+// can wait forever, and Get panics as it does at top level. A goroutine a
+// constructor starts must use [Scope.Resolve] or [Scope.ResolveContext] rather
 // than [Scope.Get], because Get reports failure by panicking and that panic
 // cannot unwind to the enclosing call from another goroutine. A
 // [Binding.OnStart] hook must not resolve a service that depends on the one
@@ -236,8 +241,6 @@ func (s *Scope) Child(name string) *Scope {
 	s.st.mu.Unlock()
 	return &Scope{st: st, r: s.r, module: s.module}
 }
-
-func (s *Scope) view(r *resolver) *Scope { return &Scope{st: s.st, r: r, module: s.module} }
 
 // A Module is a unit of wiring: a function that registers into a scope.
 // Modules compose by ordinary function composition, and [Scope.Use] applies

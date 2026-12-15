@@ -207,6 +207,21 @@ func finished(ctx context.Context, done <-chan struct{}) bool {
 	}
 }
 
+// runShared lets a caller stop waiting without cancelling the work it claimed.
+func runShared(wait func(<-chan struct{}) error, work func() (any, error)) (any, error) {
+	var v any
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		v, err = work()
+	}()
+	if waitErr := wait(done); waitErr != nil {
+		return nil, waitErr
+	}
+	return v, err
+}
+
 // hookKey marks a context as belonging to a lifecycle hook.
 type hookKey struct{}
 
@@ -248,17 +263,28 @@ func panicError(rec any) error {
 	return fmt.Errorf("panic: %v", rec)
 }
 
+// A child's deadline can end its wait, not its parent's start step.
+func (d dep) start(ctx context.Context, op *startup) error {
+	if op.forScope(d.holder) == op {
+		return d.in.ensureStarted(ctx, d.holder, op)
+	}
+	_, err := runShared(op.wait, func() (any, error) {
+		return nil, d.in.ensureStarted(ctx, d.holder, nil)
+	})
+	return err
+}
+
 // start runs OnStart and launches the worker. The worker's context is
 // detached from ctx so that Stop cancels it, in dependency order, rather than
 // the application context.
-func (in *instance) start(ctx context.Context, owner *state) error {
+func (in *instance) start(ctx context.Context, owner *state, op *startup) error {
 	// A resolution from a hook can reach this instance ahead of build order.
 	for _, d := range in.deps {
 		if phase(d.in.ready.Load()) == phaseStarted {
 			continue
 		}
 		if dctx, running := d.holder.runContext(); running {
-			if err := d.in.ensureStarted(dctx, d.holder); err != nil {
+			if err := d.start(dctx, op); err != nil {
 				return err
 			}
 		}
@@ -266,7 +292,7 @@ func (in *instance) start(ctx context.Context, owner *state) error {
 	b := in.b
 	if b.onStart != nil {
 		t0 := time.Now()
-		err := callHook(inHook(ctx, owner), b.onStart, in.value)
+		err := callHook(inHook(op.context(ctx), owner), b.onStart, in.value)
 		owner.report(EventStart, b, t0, err)
 		if err != nil {
 			return err
@@ -311,13 +337,15 @@ func (in *instance) claimStart(owner *state) bool {
 }
 
 // ensureStarted runs the start step or shares the result of its owner.
-func (in *instance) ensureStarted(ctx context.Context, owner *state) error {
+func (in *instance) ensureStarted(ctx context.Context, owner *state, op *startup) error {
 	if !in.claimStart(owner) {
 		owner.mu.Lock()
 		if in.ph == phaseStarting {
 			done := waitOn(&in.startingCh)
 			owner.mu.Unlock()
-			<-done
+			if err := op.wait(done); err != nil {
+				return err
+			}
 			owner.mu.Lock()
 		}
 		err := in.err
@@ -327,7 +355,7 @@ func (in *instance) ensureStarted(ctx context.Context, owner *state) error {
 	if !in.gateStart(owner) {
 		return nil
 	}
-	err := in.start(ctx, owner)
+	err := in.start(ctx, owner, op)
 	owner.mu.Lock()
 	if err == nil {
 		in.ph = phaseStarted
@@ -533,6 +561,47 @@ func onlyCancellation(err error) bool {
 	return false
 }
 
+// A startup travels with the work Start drives, never with the scope.
+type startup struct {
+	rec  *startRec
+	ctx  context.Context
+	done atomic.Bool
+}
+
+type startupKey struct{}
+
+// forScope keeps a child's Start from setting its parent's initialization budget.
+func (op *startup) forScope(st *state) *startup {
+	if op != nil && !op.done.Load() {
+		if r, _ := st.currentStart(); r == op.rec {
+			return op
+		}
+	}
+	return nil
+}
+
+func (op *startup) context(fallback context.Context) context.Context {
+	if op != nil {
+		return op.ctx
+	}
+	return fallback
+}
+
+// A startup deadline can end a wait, but ordinary cancellation is a shutdown request.
+func (op *startup) wait(done <-chan struct{}) error {
+	if op == nil {
+		<-done
+		return nil
+	}
+	if !finished(op.ctx, done) {
+		if err := expired(op.ctx); err != nil {
+			return err
+		}
+		<-done
+	}
+	return nil
+}
+
 // Start builds every Eager binding in registration order, then runs the
 // start step of everything built so far in build order. A resolution during
 // this phase can start a service early, dependencies first. If a constructor
@@ -540,9 +609,9 @@ func onlyCancellation(err error) bool {
 // did start, child scopes included; a service built but never started is not
 // stopped, so acquire resources in OnStart when the binding declares one.
 //
-// A ctx whose deadline passes ends the start between steps and rolls back;
-// Run bounds it with StartTimeout. The rollback detaches ctx, so Start itself
-// can outlast the deadline waiting for what it has to undo.
+// A deadline ends startup between steps or while waiting for a shared
+// build or start step. [Scope.Run] sets a separate [StartTimeout]. Start's
+// rollback detaches ctx, so cleanup can outlast the deadline.
 //
 // After Start returns, a service built later starts as part of being built.
 // Start may be called once, and builds only this scope's own Eager bindings.
@@ -556,10 +625,8 @@ func (s *Scope) Start(ctx context.Context) error {
 // uses its own context for both, detaching it for the rollback, and Run
 // applies StartTimeout, StopTimeout and signals.
 //
-// ctx is the scope's context for as long as it runs, so it is what constructors
-// read and what starts a service built after this returns; phase bounds only
-// the eager builds and start hooks this call drives. A worker's context is
-// detached from phase, as instance.start says.
+// ctx is the scope's context for as long as it runs. Only work driven
+// by this call gets phase, never a worker or an unrelated resolution.
 func (s *Scope) start(ctx, phase context.Context, rollback func() error) (err error) {
 	defer recoverAbort(&err)
 	s.st.freeze()
@@ -567,15 +634,9 @@ func (s *Scope) start(ctx, phase context.Context, rollback func() error) (err er
 	if !rec.ctx.CompareAndSwap(nil, &ctx) {
 		return errors.New("di: Start called twice")
 	}
-	eager := s.st.reg.Load().eager // a registry is never written to; a later freeze stores a new one
-
-	if err := s.buildEager(phase, eager); err != nil {
-		return errors.Join(err, rollback())
-	}
-
-	s.st.running.Store(true)
-
-	if err := s.st.startTree(phase); err != nil {
+	op := &startup{rec: rec}
+	op.ctx = context.WithValue(phase, startupKey{}, op)
+	if err = s.startServices(op); err != nil {
 		return errors.Join(err, rollback())
 	}
 	if s.st.isStopped() {
@@ -596,39 +657,40 @@ func expired(phase context.Context) error {
 	return nil
 }
 
-// buildEager builds the eager bindings, turning a constructor failure into an
-// error rather than letting it unwind past Start's rollback. A constructor
-// takes its context from the scope rather than from here, so the phase bounds
-// how many are built, not how long one may take.
-func (s *Scope) buildEager(phase context.Context, eager []*binding) (err error) {
+// startServices turns a constructor failure into an error for Start's rollback.
+func (s *Scope) startServices(op *startup) (err error) {
+	defer op.done.Store(true)
 	defer recoverAbort(&err)
-	for _, b := range eager {
-		if err := expired(phase); err != nil {
+	for _, b := range s.st.reg.Load().eager {
+		if err := expired(op.ctx); err != nil {
 			return err
 		}
+		res := s.enter()
+		res.startup = op
 		if b.group {
 			// A group member is not reachable by key.
-			s.enter().resolve(b, s.st)
+			res.resolve(b, s.st)
 			continue
 		}
 		// By key, so whichever registration owns the key is what gets built.
-		s.enter().resolveKey(want{param: b.key.t})
+		res.resolveKey(want{param: b.key.t})
 	}
-	return nil
+	s.st.running.Store(true)
+	return s.st.startTree(op)
 }
 
 // startTree visits everything published before running was set. Later
 // publications start in await. A child with its own Start drives its subtree.
-func (st *state) startTree(phase context.Context) error {
+func (st *state) startTree(op *startup) error {
 	st.mu.Lock()
 	started := st.started // append-only
 	children := slices.Clone(st.children)
 	st.mu.Unlock()
 	for _, in := range started {
-		if err := expired(phase); err != nil {
+		if err := expired(op.ctx); err != nil {
 			return err
 		}
-		if err := in.ensureStarted(phase, st); err != nil {
+		if err := in.ensureStarted(*op.rec.ctx.Load(), st, op); err != nil {
 			return err
 		}
 	}
@@ -636,17 +698,17 @@ func (st *state) startTree(phase context.Context) error {
 		if r := c.start.Load(); r != nil && r.ctx.Load() != nil {
 			continue
 		}
-		if err := c.startTree(phase); err != nil {
+		if err := c.startTree(op); err != nil {
 			return err
 		}
 	}
-	return expired(phase)
+	return expired(op.ctx)
 }
 
-// Context returns the context passed to Start (or Run) on this scope or the
-// nearest started ancestor, for constructors to dial and query with: it is
-// cancelled when that call's context is, and carries its values. Before Start
-// it returns context.Background().
+// Context returns the context passed to Start or Run on this scope or the
+// nearest started ancestor. Before Start it returns context.Background().
+// It never adds [StartTimeout]; use [Scope.WireContext] or [Scope.ProvideContext]
+// for initialization that needs the startup deadline.
 func (s *Scope) Context() context.Context {
 	if ctx, _ := s.st.runContext(); ctx != nil {
 		return ctx

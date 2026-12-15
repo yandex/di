@@ -295,10 +295,10 @@ func TestNeedsRejections(t *testing.T) {
 			s.Wire[*wRouter](newWRouter).
 				Needs(di.Optional[*wTracer](), di.Optional[*wTracer]())
 		}},
-		{"on a closure", "applies to a Wire or Wrap constructor", func(s *di.Scope) {
+		{"on a closure", "applies to a Wire, WireContext or Wrap constructor", func(s *di.Scope) {
 			s.Provide(func(*di.Scope) *wDB { return &wDB{} }).Needs(di.Optional[*wTracer]())
 		}},
-		{"on a value", "applies to a Wire or Wrap constructor", func(s *di.Scope) {
+		{"on a value", "applies to a Wire, WireContext or Wrap constructor", func(s *di.Scope) {
 			s.Value(&wDB{}).Needs(di.Optional[*wTracer]())
 		}},
 		{"the zero Need", "the zero Need", func(s *di.Scope) {

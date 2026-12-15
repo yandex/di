@@ -1,7 +1,7 @@
 package di
 
-// Checking the declared graph. Wire and Wrap declare their dependencies; a
-// Provide closure reveals them as it runs and is reported as unchecked.
+// Wire, WireContext and Wrap declare dependencies. Provide and ProvideContext
+// reveal them as they run and are reported as unchecked.
 // Nothing here resolves or builds: it reads bindings and their declared lists
 // after committing pending registrations, as a lookup would.
 
@@ -28,8 +28,8 @@ type Validation struct {
 	// nothing is owed, and what neither the scope nor the stubs provide is in
 	// Errors.
 	Owed []string
-	// Unchecked lists the Provide closures in the chain, whose dependencies
-	// are known only once they run, one human-readable line each.
+	// Unchecked lists the Provide and ProvideContext closures in the chain,
+	// whose dependencies are known only once they run, one line each.
 	Unchecked []string
 }
 

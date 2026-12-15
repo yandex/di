@@ -23,6 +23,8 @@ the scope is first resolved.
 |---|---|
 | `s.Provide(func(*di.Scope) T)` | A lazily built singleton. `T` is inferred. |
 | `s.Wire[T](NewT)` | A lazily built singleton from a plain constructor. Its parameters are its dependencies; see [Validate](#validate). |
+| `s.WireContext[T](NewT)` | Like `Wire`, with an [initialization context](#startup-deadlines) as the first parameter. |
+| `s.ProvideContext(func(context.Context, *di.Scope) T)` | Like `Provide`, with the same initialization context. |
 | `s.Wrap[T](fn)` | A wrapper over what serves `T`: `fn` takes that value first, then its dependencies; see [Wrapping a service](#wrapping-a-service). |
 | `s.Value(v)` | An instance you already have. |
 | `s.Use(mods...)` | What the modules register, attributed to them by name. |
@@ -32,7 +34,7 @@ the scope is first resolved.
 | `.Scoped()` | One instance per resolving scope, built and stopped there. |
 | `.Group()` | A member of the group for `T`, read back with `s.All[T]()`. |
 | `.Eager()` | Build during `Start`, in registration order. |
-| `.Needs(...)` | How to fill a `Wire` parameter that is not a plain dependency: `di.AllOf[T]()` for a `[]T` or `...T` holding the group, `di.Optional[T]()` for one that may go unprovided. |
+| `.Needs(...)` | How to fill a declared parameter that is not a plain dependency: `di.AllOf[T]()` for a `[]T` or `...T` holding the group, `di.Optional[T]()` for one that may go unprovided. |
 | `.Override()` | Replace an earlier registration of `T` in this scope; a second one without it is rejected. |
 | `.OnStart(f)`, `.OnStop(f)` | Lifecycle hooks, `f` is `func(context.Context, T) error`. |
 | `.OnDrain(f)` | Runs before anything is stopped, while the scope still resolves. |
@@ -44,10 +46,11 @@ To get a service back:
 |---|---|
 | `s.Get[T]()` | `T`. Inside a constructor a failure unwinds to the caller; at top level it panics with the error. |
 | `s.Resolve[T]()` | `(T, error)`. Never panics on a wiring problem. |
+| `s.ResolveContext[T](ctx)` | Like `Resolve`, with a cancellable wait. Pass an `OnStart` context to share its [startup deadline](#startup-deadlines). |
 | `s.Maybe[T]()` | `(T, bool)`; see [Optional dependencies](#optional-dependencies). |
 | `s.All[T]()` | Every member of the group for `T`, across the scope chain. |
 | `s.Must(v, err)` | `v`, or aborts the constructor with `err`. |
-| `s.Context()` | The context passed to `Start`, so constructors can dial with a deadline. |
+| `s.Context()` | The context passed to `Start` or `Run`, without `StartTimeout`. |
 
 Errors wrap `di.ErrNotProvided`, `di.ErrCycle` or `di.ErrStopped`:
 
@@ -200,16 +203,50 @@ at or above it, as `Context` does. `dihttp.Serve` does all of this for an
 `SIGINT` or `SIGTERM` arrives, or `Shutdown` is called, then stop with a
 bounded context. A second signal cancels that context.
 
-Both phases are bounded, 15 seconds each by default. `StartTimeout` expires
-the context the `OnStart` hooks receive and ends the start between steps, so
-a hook waiting on something that never arrives fails and rolls back instead
-of hanging the process; `StartTimeout(0)` takes the bound off.
+Both phases default to 15 seconds. Set `di.StartTimeout(0)` or
+`di.StopTimeout(0)` to turn off the corresponding timeout.
 
-It bounds that phase and no more. A constructor reads `Scope.Context`, which
-is the context `Run` was called with, and a worker runs for as long as its
-service. A service resolved from *inside* a start hook is started there and
-then, on the scope's context, so a hook that waits on such a service is not
-bounded either — the deadline is checked between the steps `Start` drives.
+### Startup deadlines
+
+For a constructor that does I/O, use `WireContext`. The first parameter must
+be `context.Context`; only the remaining parameters are dependencies. If you
+need the scope too, use `ProvideContext(func(ctx context.Context, s *di.Scope) T)`.
+Plain `Wire` still treats a `context.Context` parameter as a dependency key.
+
+```go
+// func DialDB(ctx context.Context, cfg Config) (*DB, error)
+app.WireContext[*DB](DialDB).
+    OnStop(func(_ context.Context, db *DB) error { return db.Close() })
+
+app.Wire[*Cache](newCache).Eager().
+    OnStart(func(ctx context.Context, cache *Cache) error {
+        if !cache.WarmupEnabled {
+            return nil
+        }
+        db, err := app.ResolveContext[*DB](ctx)
+        if err != nil {
+            return err
+        }
+        return cache.Warmup(ctx, db)
+    })
+```
+
+With `app.Run(ctx, di.StartTimeout(20*time.Second))`, dialing and warming
+share **one deadline**, not 20 seconds each. Eager constructors and their
+dependencies inherit it automatically. From a hook, pass the hook's context
+to `ResolveContext` to include work it starts. A plain `Get` or `Resolve` on
+`app` has no way to tell that a hook called it.
+
+The deadline is cooperative. Use the context for I/O, not for the lifetime
+of a service. Startup can stop waiting for another build or hook and begin
+rollback, but it cannot interrupt a constructor or hook that ignores its
+context. Rollback has its own stop timeout.
+
+Outside startup, constructors get the holder's `Scope.Context()`. Passing a
+request context to `ResolveContext` lets the request stop waiting, even if
+it was first to ask. It cannot cancel initialization for other callers.
+A child can time out waiting for a parent singleton without cancelling it.
+Workers run until shutdown, not until the startup deadline.
 
 <details>
 <summary><code>examples/server/main.go</code>, an HTTP server with OnStart, Go, OnDrain and OnStop, run with a stop timeout</summary>
@@ -1058,8 +1095,8 @@ func TestRepo(t *testing.T) {
 A wired constructor's dependencies are known at registration, so the graph
 can be checked with nothing built. `Validate` reports what would fail: a
 missing dependency, a cycle, or a singleton that would build a
-request-scoped service in the wrong scope. `Provide` closures are listed as
-unchecked.
+request-scoped service in the wrong scope. `Provide` and `ProvideContext`
+closures are listed as unchecked.
 
 <details>
 <summary><code>examples/wire/main.go</code>, the program that prints the output below</summary>
@@ -1150,7 +1187,7 @@ di: *net/http.Request: not provided in scope root (needed by [*main.Mailer *main
 
 | Call | Returns |
 |---|---|
-| `s.Validate()` | A `Validation`. `Err()` joins `Errors`, the failures the declared graph proves. `Owed` lists what a `Scoped` binding needs that this scope does not provide, left to the scope that resolves it. `Unchecked` lists the `Provide` closures. `Owed` and `Unchecked` are human-readable lines. |
+| `s.Validate()` | A `Validation`. `Err()` joins `Errors`, the failures the declared graph proves. `Owed` lists what a `Scoped` binding needs that this scope does not provide, left to the scope that resolves it. `Unchecked` lists the `Provide` and `ProvideContext` closures. `Owed` and `Unchecked` are human-readable lines. |
 | `s.Validate(di.Provided[T]()...)` | The same check as the resolving scope would make it, told that it holds a `T`. With stubs nothing is owed: what neither the scope nor the stubs provide is an error. |
 
 A `Scoped` binding is checked as the calling scope would resolve it, so what

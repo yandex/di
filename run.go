@@ -43,18 +43,17 @@ const defaultTimeout = 15 * time.Second
 // exitSignals are what make Run exit: an interrupt or a termination request.
 var exitSignals = []os.Signal{os.Interrupt, syscall.SIGTERM}
 
-// StartTimeout bounds how long Run's start may take: the context the OnStart
-// hooks Start runs receive expires after d, and once it has, the start ends at
-// the next step and rolls back what it had started. The default is 15 seconds;
-// a d of zero or less takes the bound off, leaving the start bounded only by
-// the context Run was called with and a second signal.
+// StartTimeout sets one deadline for startup under [Scope.Run]. It defaults
+// to 15 seconds; d <= 0 disables the additional deadline.
 //
-// It bounds that phase and no more. A constructor reads Scope.Context, which
-// stays the context Run was called with, and a worker runs for as long as its
-// service; a service resolved from inside a start hook starts on the scope's
-// context too, so a hook that waits on one of those is not bounded either.
-// Nothing here cuts short a constructor or hook that ignores its context: the
-// phase ends between steps.
+// [Scope.WireContext] and [Scope.ProvideContext] constructors and
+// [Binding.OnStart] hooks driven by startup share this deadline. In a hook,
+// pass its context to [Scope.ResolveContext] to include dynamic dependencies.
+// Neither [Scope.Context] nor a worker inherits the timeout.
+//
+// The deadline ends startup between steps or while waiting for another
+// resolution. It cannot interrupt user code that ignores its context.
+// Rollback uses [StopTimeout].
 func StartTimeout(d time.Duration) RunOption { return func(c *runConfig) { c.startTimeout = d } }
 
 // StopTimeout bounds how long Stop may take once Run decides to exit. The

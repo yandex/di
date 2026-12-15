@@ -8,6 +8,23 @@ upgrade can break a caller.
 
 ## [Unreleased]
 
+An upgrade does not break callers.
+
+### Added
+
+- `WireContext` and `ProvideContext` pass an initialization context to
+  constructors. During startup they share `StartTimeout` with start hooks.
+  Plain `Wire` still treats `context.Context` as a dependency key.
+- `ResolveContext` lets an `OnStart` hook include dynamic dependencies in
+  the same startup deadline. Outside startup, cancelling a request ends its
+  wait without cancelling shared initialization.
+
+### Fixed
+
+- A startup deadline can begin rollback while another resolution is
+  building or starting a service. Cleanup still waits for outstanding hooks
+  within its own timeout.
+
 ## [digrpc/v1.0.2] - 2026-12-17
 
 The gRPC adapter now requires `golang.yandex/di` v1.0.2. No exported API
