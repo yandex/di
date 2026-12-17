@@ -8,7 +8,7 @@ module golang.yandex/di/digrpc
 go 1.27
 
 require (
-	golang.yandex/di v1.0.0
+	golang.yandex/di v1.0.2
 	google.golang.org/grpc v1.80.0
 )
 

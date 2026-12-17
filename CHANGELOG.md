@@ -8,11 +8,18 @@ upgrade can break a caller.
 
 ## [Unreleased]
 
+## [digrpc/v1.0.2] - 2026-12-17
+
+The gRPC adapter now requires `golang.yandex/di` v1.0.2. No exported API
+changes. Upgrade with `go get golang.yandex/di/digrpc@v1.0.2`.
+
 ### Fixed
 
-- In `digrpc`, a constructor error with a nil or OK status fails the call
-  with `Internal`. `Serve` rejects a nil server before listening and bounds
-  the wait for in-flight handlers by the drain context.
+- A constructor error with a nil or OK gRPC status now fails the call with
+  `Internal`.
+- `Serve` rejects a nil server before listening. When the drain context
+  expires, the hook returns the context error and the worker waits for
+  in-flight handlers before teardown.
 
 ## [1.0.2] - 2026-12-17
 
@@ -1514,4 +1521,5 @@ checks, `Run` and `Shutdown` for graceful termination, and observability
 events.
 
 [Unreleased]: https://github.com/yandex/di/compare/v1.0.2...HEAD
+[digrpc/v1.0.2]: https://github.com/yandex/di/tree/digrpc/v1.0.2/digrpc
 [1.0.2]: https://github.com/yandex/di/releases/tag/v1.0.2
