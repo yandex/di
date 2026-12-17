@@ -33,37 +33,14 @@ rather than the environment, and redirects anything outside it.
 
 ## Publishing
 
-GitHub Pages serves the root of `gh-pages`, not `main`. From a clean checkout
-of `main`, with Node 24+ and the Go version in `go.mod`, run:
+The [Site workflow](../.github/workflows/pages.yml) builds the site and
+coverage report when the site, guide examples, logo, Go code or coverage
+checks change. Pull requests only build. Pushes to `main` deploy to GitHub
+Pages, as does a manual run on `main`.
 
-```sh
-sh scripts/pages.sh
-npm --prefix site run preview
-```
-
-Check `/di/` and `/di/coverage.html`. The report includes Go source and is
-public even when the repository is private. Rebuild after changes to the site,
-guide examples, logo, Go code or tests. Pull requests check the same build;
-merging does not publish it.
-
-From the repository root, copy only the output (including `.nojekyll`) to a
-fresh checkout. Replace the previous files so stale assets disappear:
-
-```sh
-pages=$(mktemp -d) &&
-  git clone --single-branch -b gh-pages git@github.com:yandex/di.git "$pages" &&
-  git -C "$pages" rm -qr -- . &&
-  cp -R site/build/. "$pages/" &&
-  git -C "$pages" add -A &&
-  git -C "$pages" diff --cached --stat
-```
-
-Review the staged files, then publish with a normal fast-forward push:
-
-```sh
-git -C "$pages" commit -m "Publish site from $(git rev-parse --short HEAD)" &&
-  git -C "$pages" push origin gh-pages
-```
+The workflow adds [coverage.html](https://yandex.github.io/di/coverage.html)
+to `site/build/` after prerendering. Only hand-written tests count, just as
+in CI. A local `npm run build` does not generate this report.
 
 ## How it fits together
 

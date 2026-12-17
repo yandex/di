@@ -1,12 +1,19 @@
 name: Site
 
-# Validate the Pages build without publishing from pull requests.
 on:
+  push:
+    branches: [main]
+    paths: [site/**, examples/guide/**, docs/assets/**, "**/*.go", go.mod, scripts/uncovered.sh, .github/workflows/pages.yml]
   pull_request:
-    paths: [site/**, examples/guide/**, docs/assets/**, "**/*.go", go.mod, scripts/pages.sh, scripts/uncovered.sh, .github/workflows/pages.yml]
+    paths: [site/**, examples/guide/**, docs/assets/**, "**/*.go", go.mod, scripts/uncovered.sh, .github/workflows/pages.yml]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -17,9 +24,39 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
+          cache: false
       - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: site/package-lock.json
-      - run: sh scripts/pages.sh
+      - name: Build the site
+        working-directory: site
+        run: |
+          npm ci
+          npm run check
+          BASE_PATH=/di npm run build
+      # Match the README badge: only hand-written tests count.
+      - name: Generate the coverage report
+        run: |
+          go test -count=1 -skip '^(TestMachine|TestProperty|FuzzMachine)' -coverprofile=coverage.out ./...
+          sh scripts/uncovered.sh coverage.out
+          go tool cover -html=coverage.out -o site/build/coverage.html
+      - uses: actions/upload-pages-artifact@v5
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: site/build
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
