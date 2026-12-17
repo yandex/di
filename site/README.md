@@ -23,7 +23,7 @@ npm run dev            # Vite's server: /, /ru/, /zh/, /ja/; an edit reloads the
 npm run build          # build/ is the site
 npm run preview        # serves build/ the way Pages does
 
-BASE_PATH=/di npm run build    # what CI deploys; preview picks the base up
+BASE_PATH=/di npm run build    # preview the Pages URLs without coverage
 ```
 
 Without `BASE_PATH` the build's URLs are relative, so `build/index.html` can
@@ -31,8 +31,39 @@ be opened straight off the filesystem. With one they are absolute, which is
 what Pages needs. `npm run preview` reads the base out of the built HTML
 rather than the environment, and redirects anything outside it.
 
-`.github/workflows/pages.yml` builds on pull requests that touch `site/`,
-`examples/guide/` or `docs/assets/` and deploys on pushes to `main`.
+## Publishing
+
+GitHub Pages serves the root of `gh-pages`, not `main`. From a clean checkout
+of `main`, with Node 24+ and the Go version in `go.mod`, run:
+
+```sh
+sh scripts/pages.sh
+npm --prefix site run preview
+```
+
+Check `/di/` and `/di/coverage.html`. The report includes Go source and is
+public even when the repository is private. Rebuild after changes to the site,
+guide examples, logo, Go code or tests. Pull requests check the same build;
+merging does not publish it.
+
+From the repository root, copy only the output (including `.nojekyll`) to a
+fresh checkout. Replace the previous files so stale assets disappear:
+
+```sh
+pages=$(mktemp -d) &&
+  git clone --single-branch -b gh-pages git@github.com:yandex/di.git "$pages" &&
+  git -C "$pages" rm -qr -- . &&
+  cp -R site/build/. "$pages/" &&
+  git -C "$pages" add -A &&
+  git -C "$pages" diff --cached --stat
+```
+
+Review the staged files, then publish with a normal fast-forward push:
+
+```sh
+git -C "$pages" commit -m "Publish site from $(git rev-parse --short HEAD)" &&
+  git -C "$pages" push origin gh-pages
+```
 
 ## How it fits together
 
@@ -99,7 +130,7 @@ array follows it. Nothing checks that they agree -- `App.tsx` renders whatever
 order the array has -- so put a new step in the same place in all four files,
 and prefer a position the prose can justify over the end of the list.
 
-## Eight things worth knowing
+## Things worth knowing
 
 `src/inline-script.ts` is inlined by calling `Function.prototype.toString` on
 it, so it is cut out of its module and must close over nothing: everything it
@@ -148,14 +179,3 @@ Gravity UI's own `styles/fonts.css` pulls Inter from Google Fonts. Nothing
 third-party is on the path to rendering the page, so `src/styles/main.css`
 overrides the font stack instead; there is a comment there saying how to get
 Inter back.
-
-`site/build` is not only the site. `pages.yml` writes `coverage.html` into it
-after `npm run build` and before the artifact is uploaded, so the coverage
-report is served by the same deploy as the pages that link to it. Two
-consequences: a local `npm run build` gives a tree without it, and the report
-is the one thing on this site no local build reproduces; and the workflow's
-path filter has `**/*.go` in it, so a change to Go code deploys the site.
-Narrow that filter back to `site/` and the report goes on showing whenever the
-site last changed, with nothing failing to say so. The coverage badge in the
-root README does not read from the site: it states what `ci.yml` enforces,
-that a hand-written test reaches every statement.

@@ -2,7 +2,7 @@ export const REPO = 'https://github.com/yandex/di';
 export const PKG_DOC = 'https://pkg.go.dev/golang.yandex/di';
 
 /**
- * GitHub Pages serves a project site under /<repo>; the workflow sets
+ * GitHub Pages serves a project site under /<repo>; scripts/pages.sh sets
  * BASE_PATH=/di. Every in-site URL goes through `url`.
  */
 export const BASE = (process.env['BASE_PATH'] ?? '').replace(/\/$/, '');
