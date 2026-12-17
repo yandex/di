@@ -1,0 +1,23 @@
+registered directly
+  provides   *slog.Logger
+config.Module
+  provides   config.Config
+storage.Module
+  provides   *storage.db, storage.Store
+  needs      config.Config ← config.Module
+cache.Module
+  provides   *cache.cache
+  wraps      storage.Store ← storage.Module
+mail.Module
+  provides   *mail.Mailer
+  needs      *slog.Logger ← registered directly
+dihttp.Module
+  provides   dihttp.Middleware
+  unchecked  dihttp.Middleware (closures: needs known when they run)
+api.Module
+  provides   *api.caller, *api.users, *api.health, *http.Server
+  needs      *http.Request ← owed to a resolving scope
+             storage.Store ← cache.Module
+             *mail.Mailer ← mail.Module
+             config.Config ← config.Module
+             dihttp.Middleware ← dihttp.Module

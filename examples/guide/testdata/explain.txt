@@ -1,0 +1,6 @@
+storage.Store: singleton wrapper in root, not built (provided at internal/cache/cache.go:70)
+├╌╌ storage.Store: singleton in root, not built (provided at internal/storage/storage.go:56)
+│   └╌╌ *storage.db: singleton in root, not built (provided at internal/storage/storage.go:53)
+│       └╌╌ config.Config: value in root, not built (provided at internal/config/config.go:27)
+└╌╌ *cache.cache: singleton in root, not built (provided at internal/cache/cache.go:69)
+declared by: *api.users in root, *api.health in root

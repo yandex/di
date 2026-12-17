@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache-dependency-path: |
+            benchmarks/go.sum
+            digrpc/go.sum
+            examples/go.sum
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -d . && exit 1)
+      - name: vet
+        run: go vet ./...
+      - name: lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+      - name: lint digrpc
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          working-directory: digrpc
+      - name: digrpc vet and test, every statement reached
+        working-directory: digrpc
+        run: |
+          go vet ./...
+          go test -race -count=1 -coverprofile=coverage.out ./...
+          sh ../scripts/uncovered.sh coverage.out
+      - name: Documentation examples are in sync
+        run: go run github.com/campoy/embedmd@v1.0.0 -d README.md docs/GUIDE.md
+      - name: examples vet, test and run
+        working-directory: examples
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          go run ./quickstart
+          go run ./scopes
+          go run ./explain
+          go run ./observe
+          go run ./reload
+      # The generated tests hunt for bugs; what they reach changes from run to
+      # run, so they count for nothing below.
+      - name: generated tests
+        run: go test -race -count=1 -run '^(TestMachine|TestProperty|FuzzMachine)' ./...
+      # Every statement is reached by a hand-written test, every run: a block
+      # no test reaches fails the job and is named.
+      - name: hand-written tests reach every statement
+        run: |
+          go test -race -count=1 -skip '^(TestMachine|TestProperty|FuzzMachine)' -coverprofile=coverage.out ./...
+          sh scripts/uncovered.sh coverage.out
+      - name: benchmarks compile and run
+        working-directory: benchmarks
+        run: |
+          go vet ./...
+          go test -run '^$' -bench . -benchtime=50ms ./...
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache-dependency-path: |
+            benchmarks/go.sum
+            examples/go.sum
+      - name: fuzz the container against its invariants
+        run: go test -run '^$' -fuzz 'FuzzMachine$' -fuzztime 90s .
+      - name: fuzz the concurrent oracles
+        run: go test -race -run '^$' -fuzz FuzzMachineConcurrent -fuzztime 90s .
+      - name: upload any failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus
+          path: testdata/fuzz/
