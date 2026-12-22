@@ -46,7 +46,6 @@ To get a service back:
 |---|---|
 | `s.Get[T]()` | `T`. Inside a constructor a failure unwinds to the caller; at top level it panics with the error. |
 | `s.Resolve[T]()` | `(T, error)`. Never panics on a wiring problem. |
-| `s.ResolveContext[T](ctx)` | Like `Resolve`, with a cancellable wait. Pass an `OnStart` context to share its [startup deadline](#startup-deadlines). |
 | `s.Maybe[T]()` | `(T, bool)`; see [Optional dependencies](#optional-dependencies). |
 | `s.All[T]()` | Every member of the group for `T`, across the scope chain. |
 | `s.Must(v, err)` | `v`, or aborts the constructor with `err`. |
@@ -213,40 +212,32 @@ be `context.Context`; only the remaining parameters are dependencies. If you
 need the scope too, use `ProvideContext(func(ctx context.Context, s *di.Scope) T)`.
 Plain `Wire` still treats a `context.Context` parameter as a dependency key.
 
+For example, if `NewCache` takes a `*DB`, declare that dependency in
+the constructor rather than looking it up in a hook:
+
 ```go
 // func DialDB(ctx context.Context, cfg Config) (*DB, error)
 app.WireContext[*DB](DialDB).
     OnStop(func(_ context.Context, db *DB) error { return db.Close() })
 
-app.Wire[*Cache](newCache).Eager().
+app.Wire[*Cache](NewCache).Eager().
     OnStart(func(ctx context.Context, cache *Cache) error {
-        if !cache.WarmupEnabled {
-            return nil
-        }
-        db, err := app.ResolveContext[*DB](ctx)
-        if err != nil {
-            return err
-        }
-        return cache.Warmup(ctx, db)
+        return cache.Warmup(ctx)
     })
 ```
 
 With `app.Run(ctx, di.StartTimeout(20*time.Second))`, dialing and warming
-share **one deadline**, not 20 seconds each. Eager constructors and their
-dependencies inherit it automatically. From a hook, pass the hook's context
-to `ResolveContext` to include work it starts. A plain `Get` or `Resolve` on
-`app` has no way to tell that a hook called it.
+share **one deadline**, not 20 seconds each. It follows eager builds through
+their dependencies, including lookups on the scope handed to a constructor.
 
-The deadline is cooperative. Use the context for I/O, not for the lifetime
-of a service. Startup can stop waiting for another build or hook and begin
-rollback, but it cannot interrupt a constructor or hook that ignores its
-context. Rollback has its own stop timeout.
+A separate lookup, even one made from a hook, uses the owning scope's
+`Context()`. So does a parent singleton built for a separately started
+child. Neither `Scope.Context()` nor workers inherit `StartTimeout`.
 
-Outside startup, constructors get the holder's `Scope.Context()`. Passing a
-request context to `ResolveContext` lets the request stop waiting, even if
-it was first to ask. It cannot cancel initialization for other callers.
-A child can time out waiting for a parent singleton without cancelling it.
-Workers run until shutdown, not until the startup deadline.
+The deadline is cooperative. Use the initialization context for I/O, not
+for the lifetime of a service. Startup checks the deadline between steps.
+It still waits for shared builds and hooks, and cannot interrupt code that
+ignores its context. Rollback has its own stop timeout.
 
 <details>
 <summary><code>examples/server/main.go</code>, an HTTP server with OnStart, Go, OnDrain and OnStop, run with a stop timeout</summary>

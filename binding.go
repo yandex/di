@@ -280,7 +280,7 @@ func (s *Scope) Wrap[T any](fn any) Binding[T] {
 		}
 		// Resolved as a dependency, which records the edge, keeps build order
 		// and catches a wrapper that reaches back into itself.
-		args[0] = argument(s.enter().resolve(inner, at), ft.In(0))
+		args[0] = argument(s.resolve(inner, at), ft.In(0))
 		s.arguments(wants, args[1:])
 		return call(invoke, args, fails, served)
 	}, func(b *binding) {
@@ -575,14 +575,13 @@ func params(ft reflect.Type, from int) []want {
 // arguments resolves each of wants from s into the corresponding slot of
 // args, by the kind Needs left on it.
 func (s *Scope) arguments(wants []want, args []reflect.Value) {
-	res := s.enter()
 	for i, w := range wants {
 		if w.kind != wantGroup {
-			v, _ := res.resolveKey(w)
+			v, _ := s.resolveKey(w)
 			args[i] = argument(v, w.param)
 			continue
 		}
-		members := res.all(w.key())
+		members := s.all(w.key())
 		if len(members) == 0 {
 			args[i] = reflect.Zero(w.param) // the nil slice All returns
 			continue
@@ -593,6 +592,7 @@ func (s *Scope) arguments(wants []want, args []reflect.Value) {
 		}
 		args[i] = slice
 	}
+	s.startup.checkBuild() // the last dependency may have used up the deadline
 }
 
 // current is the registration serving k in this scope as of now, pending or
@@ -814,8 +814,7 @@ func (b Binding[T]) Eager() Binding[T] { return b.edit(func(b *binding) { b.eage
 // starts it: one that panics fails the start step, like a panicking
 // constructor, and the service is never served.
 //
-// Hooks driven by [Scope.Run] share [StartTimeout]. Pass ctx to
-// [Scope.ResolveContext] to include a dynamic dependency in that startup.
+// Hooks driven by [Scope.Run] share [StartTimeout] with eager constructors.
 // Use [Scope.Context] for work that outlives startup.
 //
 // A binding has one OnStart, and a second is rejected: put the whole start in

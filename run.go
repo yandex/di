@@ -46,14 +46,14 @@ var exitSignals = []os.Signal{os.Interrupt, syscall.SIGTERM}
 // StartTimeout sets one deadline for startup under [Scope.Run]. It defaults
 // to 15 seconds; d <= 0 disables the additional deadline.
 //
-// [Scope.WireContext] and [Scope.ProvideContext] constructors and
-// [Binding.OnStart] hooks driven by startup share this deadline. In a hook,
-// pass its context to [Scope.ResolveContext] to include dynamic dependencies.
-// Neither [Scope.Context] nor a worker inherits the timeout.
+// Eager [Scope.WireContext] and [Scope.ProvideContext] constructors, their
+// dependencies and [Binding.OnStart] hooks driven by startup share this
+// deadline. Neither [Scope.Context] nor a worker inherits it. A new
+// resolution from a hook uses the scope context, not the hook's deadline.
 //
-// The deadline ends startup between steps or while waiting for another
-// resolution. It cannot interrupt user code that ignores its context.
-// Rollback uses [StopTimeout].
+// Startup checks the deadline between steps. It waits for shared builds
+// and cannot interrupt user code that ignores its context. Rollback uses
+// [StopTimeout].
 func StartTimeout(d time.Duration) RunOption { return func(c *runConfig) { c.startTimeout = d } }
 
 // StopTimeout bounds how long Stop may take once Run decides to exit. The

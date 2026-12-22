@@ -32,10 +32,9 @@ func (a abort) String() string { return a.err.Error() }
 // a plain registration of the same type are different bindings, and one
 // Scoped binding is a different node in each scope that holds an instance.
 type resolver struct {
-	parent  *resolver
-	b       *binding // nil on the root node, which resolves nothing itself
-	holder  *state
-	startup *startup // only for initialization driven by the holder's Start
+	parent *resolver
+	b      *binding // nil on the root node, which resolves nothing itself
+	holder *state
 
 	// done marks a node whose resolution has returned. The path stays whole
 	// for error messages, but a finished node is no longer a dependency: a
@@ -219,40 +218,35 @@ func (st *state) lookup(k key) (*binding, *state) {
 // point makes top-level calls.
 func (s *Scope) inFlight() bool { return s.r != nil && !s.r.done.Load() }
 
-// A caller can abandon its wait. Only startup follows the initialization
-// into the next constructor, never an arbitrary caller's context.
-type resolution struct {
-	st      *state
-	r       *resolver
-	startup *startup
-	caller  context.Context
-}
-
-func (s *Scope) enter() resolution {
-	r := s.r
-	if !s.inFlight() {
-		r = topLevel
+// enter returns a view carrying a resolver, starting a new resolution unless
+// one is in flight.
+func (s *Scope) enter() *Scope {
+	if s.inFlight() {
+		return s
 	}
-	return resolution{st: s.st, r: r, startup: r.startup}
+	return s.view(topLevel)
 }
 
 func (s *Scope) buildContext() context.Context {
-	return s.r.startup.context(s.Context())
+	if s.startup != nil {
+		return s.startup.ctx
+	}
+	return s.Context()
 }
 
 // get is the panic boundary for Get and Maybe outside a constructor.
 func (s *Scope) get[T any](kind wantKind) (T, bool) {
-	res := s.enter()
-	if res.r.b == nil {
+	if !s.inFlight() {
 		defer unwrapAbort()
+		s = s.view(topLevel)
 	}
-	v, ok := res.resolveKey(want{param: reflect.TypeFor[T](), kind: kind})
+	v, ok := s.resolveKey(want{param: reflect.TypeFor[T](), kind: kind})
 	return as[T](v), ok
 }
 
 // resolveKey handles non-group requests, keyed by their parameter type.
 // Only an absent optional dependency returns false.
-func (s resolution) resolveKey(w want) (any, bool) {
+func (s *Scope) resolveKey(w want) (any, bool) {
 	k := key{t: w.param}
 	for {
 		b, owner := s.st.lookup(k)
@@ -276,7 +270,7 @@ func (s resolution) resolveKey(w want) (any, bool) {
 }
 
 // refuseIfStopped aborts a resolution of k from a stopped scope.
-func (s resolution) refuseIfStopped(k key) {
+func (s *Scope) refuseIfStopped(k key) {
 	if s.st.isStopped() {
 		panic(abort{fmt.Errorf("di: %s: %w%s", k, ErrStopped, s.r.path())})
 	}
@@ -433,7 +427,7 @@ func (r *resolver) readGroup(k key, from *state, seen []*binding) {
 
 // resolve produces b's value for the resolving scope s, honouring the
 // binding's lifetime and starting the instance when the scope is running.
-func (s resolution) resolve(b *binding, owner *state) any {
+func (s *Scope) resolve(b *binding, owner *state) any {
 	v, _ := s.resolveBy(b, owner, false)
 	return v
 }
@@ -441,7 +435,7 @@ func (s resolution) resolve(b *binding, owner *state) any {
 // resolveBy is resolve for a binding found by key when byKey is set: it
 // reports false, having built nothing, when an Override replaced b after it
 // was looked up.
-func (s resolution) resolveBy(b *binding, owner *state, byKey bool) (any, bool) {
+func (s *Scope) resolveBy(b *binding, owner *state, byKey bool) (any, bool) {
 	s.refuseIfStopped(b.key)
 	holder := owner // b.holderIn(owner, s.st), written out: the call costs a warm Get 7%
 	if b.scoped {
@@ -452,11 +446,14 @@ func (s resolution) resolveBy(b *binding, owner *state, byKey bool) (any, bool) 
 	}
 	used := b.used.Load()
 	if !used {
-		// await holds the key against an override until it publishes used,
-		// even if a ResolveContext caller has stopped waiting.
+		// Hold the key against an override while this resolution runs, so a
+		// constructor cannot replace the registration it is built from. used
+		// is set before this is dropped, and a freeze claims before it reads
+		// used, so the two guards leave no gap.
 		if !b.hold(owner, byKey) {
 			return nil, false
 		}
+		defer b.resolving.Add(-1)
 	}
 	in := holder.instanceFor(b)
 	var v any
@@ -469,11 +466,14 @@ func (s resolution) resolveBy(b *binding, owner *state, byKey bool) (any, bool) 
 		// line other cores read.
 		v = in.value
 	} else {
-		child := s
-		child.r = s.r.child(b, holder)
-		child.r.startup = s.startup.forScope(holder)
+		s.startup.checkBuild()
+		sc := s.view(s.r.child(b, holder))
+		sc.startup = s.startup.forScope(holder)
+		// The node stops being a dependency when this resolution returns,
+		// however it returns. See resolver.done.
+		defer sc.r.done.Store(true)
 		var err error
-		if v, err = child.obtain(in, holder, used); err != nil {
+		if v, err = sc.await(in, holder); err != nil {
 			panic(abort{err})
 		}
 	}
@@ -501,24 +501,11 @@ func (r *resolver) dependOn(in *instance, holder *state) {
 	asker.deps = append(asker.deps, dep{in: in, holder: holder})
 }
 
-// A caller can leave shared initialization to its holder. Startup drives
-// its own work synchronously, but not a parent singleton's.
-func (s resolution) obtain(in *instance, holder *state, used bool) (any, error) {
-	if s.r.startup == nil && (s.startup != nil || s.caller != nil && s.caller.Done() != nil) {
-		return runShared(s.wait, func() (any, error) { return s.await(in, holder, used) })
-	}
-	return s.await(in, holder, used)
-}
-
 // await returns the instance's value: this branch builds it if it gets there
 // first, and otherwise waits for whoever did. It waits for the start step as
 // well, so a running scope never hands out a service whose OnStart is in
 // flight. A wait that would close a cycle is reported as ErrCycle.
-func (s resolution) await(in *instance, holder *state, used bool) (any, error) {
-	defer s.r.done.Store(true)
-	if !used {
-		defer in.b.resolving.Add(-1)
-	}
+func (s *Scope) await(in *instance, holder *state) (any, error) {
 	holder.mu.Lock()
 	for in.ph == phaseNew || !in.settled || in.ph == phaseStarting {
 		if in.ph == phaseNew {
@@ -543,11 +530,8 @@ func (s resolution) await(in *instance, holder *state, used bool) (any, error) {
 			return nil, fmt.Errorf("di: %w: %s -> %s", ErrCycle, s.r.parent.pathStr(), in.b.key)
 		}
 		holder.mu.Unlock()
-		err := s.wait(ready)
+		<-ready
 		holder.graph.unwait(e)
-		if err != nil {
-			return nil, err
-		}
 		holder.mu.Lock()
 	}
 	// A hook may be waiting for this resolution, so it cannot leave a
@@ -555,9 +539,7 @@ func (s resolution) await(in *instance, holder *state, used bool) (any, error) {
 	if in.ph == phaseBuilt {
 		if ctx, running := holder.runContext(); running {
 			holder.mu.Unlock()
-			if err := in.ensureStarted(ctx, holder, s.r.startup); err != nil {
-				return nil, err
-			}
+			_ = in.ensureStarted(ctx, holder, nil)
 			holder.mu.Lock()
 		}
 	}
@@ -574,16 +556,6 @@ func (s resolution) await(in *instance, holder *state, used bool) (any, error) {
 	}
 	holder.mu.Unlock()
 	return value, err
-}
-
-func (s resolution) wait(ready <-chan struct{}) error {
-	if s.caller == nil {
-		return s.startup.wait(ready)
-	}
-	if !finished(s.caller, ready) {
-		return s.caller.Err()
-	}
-	return nil
 }
 
 // claimBuild takes the build step for this resolution. Called with the
@@ -622,7 +594,7 @@ func (in *instance) fail(holder *state, err error) {
 // materialise builds an instance, once. A failure is recorded on the instance
 // rather than unwound, so every later resolution reports it identically, and
 // the instance is settled on the way out whatever happened.
-func (s resolution) materialise(in *instance, holder *state) {
+func (s *Scope) materialise(in *instance, holder *state) {
 	defer in.settle(holder)
 	if err := s.construct(in, holder); err != nil {
 		in.fail(holder, err)
@@ -633,7 +605,7 @@ func (s resolution) materialise(in *instance, holder *state) {
 
 // construct runs the constructor, turning a panic or an abort from a nested
 // resolution into an error, and reports the attempt to observers either way.
-func (s resolution) construct(in *instance, holder *state) (err error) {
+func (s *Scope) construct(in *instance, holder *state) (err error) {
 	b := in.b
 	t0 := time.Now()
 	defer func() {
@@ -646,7 +618,7 @@ func (s resolution) construct(in *instance, holder *state) (err error) {
 		}
 		holder.report(EventBuild, b, t0, err)
 	}()
-	in.value = b.build(&Scope{st: holder, r: s.r, module: b.module})
+	in.value = b.build(&Scope{st: holder, r: s.r, startup: s.startup, module: b.module})
 	return nil
 }
 
@@ -715,19 +687,19 @@ func (s *Scope) Maybe[T any]() (T, bool) {
 // Members have the same lifetimes and lifecycle as any other binding. A
 // member that fails to build fails All as Get fails.
 func (s *Scope) All[T any]() []T {
-	res := s.enter()
-	if res.r.b == nil {
+	if !s.inFlight() {
 		defer unwrapAbort()
+		s = s.view(topLevel)
 	}
 	var out []T
-	for _, v := range res.all(key{t: reflect.TypeFor[T]()}) {
+	for _, v := range s.all(key{t: reflect.TypeFor[T]()}) {
 		out = append(out, as[T](v))
 	}
 	return out
 }
 
 // all is All by key, shared with the AllOf parameter of a Wire constructor.
-func (s resolution) all(k key) []any {
+func (s *Scope) all(k key) []any {
 	var out []any
 	var members []*binding
 	for _, m := range s.st.groupMembers(k) {
@@ -763,26 +735,6 @@ func (s *Scope) Must[T any](v T, err error) T {
 func (s *Scope) Resolve[T any]() (v T, err error) {
 	defer recoverAbort(&err)
 	value, _ := s.enter().resolveKey(want{param: reflect.TypeFor[T]()})
-	return as[T](value), nil
-}
-
-// ResolveContext is [Scope.Resolve] with a cancellable wait. Pass the
-// context from [Binding.OnStart] to share the startup deadline with
-// constructors and hooks driven by this resolution in the same startup.
-//
-// Otherwise ctx limits only the caller's wait. A shared build or start
-// continues on its own scope's context even if the first caller leaves.
-func (s *Scope) ResolveContext[T any](ctx context.Context) (v T, err error) {
-	if err := ctx.Err(); err != nil {
-		return v, err
-	}
-	defer recoverAbort(&err)
-	res := s.enter()
-	res.caller = ctx
-	if op, ok := ctx.Value(startupKey{}).(*startup); ok {
-		res.startup = op
-	}
-	value, _ := res.resolveKey(want{param: reflect.TypeFor[T]()})
 	return as[T](value), nil
 }
 

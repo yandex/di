@@ -29,9 +29,8 @@
 // after it has been built.
 //
 // For constructors that do I/O, [Scope.WireContext] and [Scope.ProvideContext]
-// pass an initialization context first. They share startup's deadline with
-// [Binding.OnStart] hooks. A hook can include a dynamic dependency in that
-// deadline by resolving it with [Scope.ResolveContext].
+// pass an initialization context first. Eager builds and their dependencies
+// share [StartTimeout] with the [Binding.OnStart] hooks run by startup.
 //
 // # Lifetimes
 //
@@ -103,8 +102,8 @@
 // Five re-entrancy limits apply. A constructor resolves through the Scope it
 // is handed, never one it captured: a resolution through a captured Scope is a
 // new top-level one, so nothing records the dependency, a cycle through it
-// can wait forever, and Get panics as it does at top level. A goroutine a
-// constructor starts must use [Scope.Resolve] or [Scope.ResolveContext] rather
+// waits for ever instead of being reported, and Get panics as it does at top
+// level. A goroutine started by a constructor must use [Scope.Resolve] rather
 // than [Scope.Get], because Get reports failure by panicking and that panic
 // cannot unwind to the enclosing call from another goroutine. A
 // [Binding.OnStart] hook must not resolve a service that depends on the one
@@ -207,9 +206,10 @@ type Event struct {
 // Scope is a container. A Scope value handed to a constructor is a view over
 // the same state that carries the current resolution path.
 type Scope struct {
-	st     *state // what this handle is a view over
-	r      *resolver
-	module string // the Module registering through this handle, or ""
+	st      *state // what this handle is a view over
+	r       *resolver
+	startup *startup // only on views driving eager builds
+	module  string   // the Module registering through this handle, or ""
 }
 
 // New creates a root scope: a container with no parent.
@@ -239,8 +239,10 @@ func (s *Scope) Child(name string) *Scope {
 	s.st.mu.Lock()
 	s.st.children = append(s.st.children, st)
 	s.st.mu.Unlock()
-	return &Scope{st: st, r: s.r, module: s.module}
+	return &Scope{st: st, r: s.r, startup: s.startup, module: s.module}
 }
+
+func (s *Scope) view(r *resolver) *Scope { return &Scope{st: s.st, r: r, module: s.module} }
 
 // A Module is a unit of wiring: a function that registers into a scope.
 // Modules compose by ordinary function composition, and [Scope.Use] applies
@@ -255,7 +257,7 @@ type Module func(*Scope)
 // name is the enclosing function's.
 func (s *Scope) Use(mods ...Module) {
 	for _, m := range mods {
-		m(&Scope{st: s.st, r: s.r, module: moduleName(m)})
+		m(&Scope{st: s.st, r: s.r, startup: s.startup, module: moduleName(m)})
 	}
 }
 

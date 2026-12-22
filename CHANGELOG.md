@@ -13,17 +13,13 @@ An upgrade does not break callers.
 ### Added
 
 - `WireContext` and `ProvideContext` pass an initialization context to
-  constructors. During startup they share `StartTimeout` with start hooks.
-  Plain `Wire` still treats `context.Context` as a dependency key.
-- `ResolveContext` lets an `OnStart` hook include dynamic dependencies in
-  the same startup deadline. Outside startup, cancelling a request ends its
-  wait without cancelling shared initialization.
+  constructors. Eager builds and their dependencies share `StartTimeout`
+  with start hooks. Plain `Wire` still treats `context.Context` as a key.
 
 ### Fixed
 
-- A startup deadline can begin rollback while another resolution is
-  building or starting a service. Cleanup still waits for outstanding hooks
-  within its own timeout.
+- When a dependency uses up the startup deadline, startup skips the
+  remaining constructors and start hooks, including nested ones.
 
 ## [digrpc/v1.0.2] - 2026-12-17
 

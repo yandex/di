@@ -72,7 +72,6 @@ func TestWireContextLeavesOtherContextsAsKeys(t *testing.T) {
 	}
 }
 
-// A hook reaches B through C before the start walk reaches either of them.
 func TestRunSharesOneStartupDeadline(t *testing.T) {
 	s := di.New()
 	var deadline time.Time
@@ -87,46 +86,30 @@ func TestRunSharesOneStartupDeadline(t *testing.T) {
 			t.Errorf("%s deadline = %v, want %v", step, d, deadline)
 		}
 	}
-	s.ProvideContext(func(ctx context.Context, sc *di.Scope) *rA {
-		check(ctx, "A")
+	s.WireContext[int](func(ctx context.Context) int {
+		check(ctx, "dependency")
+		return 1
+	}).Scoped().OnStart(func(ctx context.Context, _ int) error {
+		check(ctx, "start dependency")
+		return nil
+	})
+	s.Wire[string](func(int) string { return "ready" }).Scoped()
+	s.ProvideContext(func(ctx context.Context, sc *di.Scope) bool {
+		check(ctx, "eager")
 		if sc.Context() != t.Context() {
 			t.Error("startup changed Scope.Context")
 		}
-		return &rA{}
-	}).Group().Eager().OnStart(func(ctx context.Context, _ *rA) error {
-		check(ctx, "start A")
-		_, err := s.ResolveContext[*rD](ctx)
+		return sc.Child("inherited").Get[string]() == "ready"
+	}).Group().Eager().OnStart(func(ctx context.Context, _ bool) error {
+		check(ctx, "start eager")
 		s.Shutdown(nil)
-		return err
-	})
-	s.WireContext[*rB](func(ctx context.Context) *rB {
-		check(ctx, "B")
-		return &rB{}
-	}).OnStart(func(ctx context.Context, _ *rB) error {
-		check(ctx, "start B")
 		return nil
 	})
-	s.Wire[*rC](func(*rB) *rC { return &rC{} }).Eager().OnStart(func(ctx context.Context, _ *rC) error {
-		check(ctx, "start C")
-		return nil
-	})
-	s.ProvideContext(func(ctx context.Context, sc *di.Scope) *rD {
-		check(ctx, "D")
-		sc.Get[*rC]()
-		return &rD{}
-	}).OnStart(func(ctx context.Context, _ *rD) error {
-		check(ctx, "start D")
-		_, err := s.ResolveContext[int](ctx)
-		return err
-	})
-	s.WireContext[int](func(ctx context.Context) int {
-		check(ctx, "nested")
-		return 1
-	})
+
 	if err := s.Run(t.Context(), di.StartTimeout(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"A", "B", "start A", "D", "start B", "start C", "start D", "nested"}
+	want := []string{"eager", "dependency", "start dependency", "start eager"}
 	if !slices.Equal(steps, want) {
 		t.Errorf("steps = %v, want %v", steps, want)
 	}
@@ -161,12 +144,6 @@ func TestStartupContextDoesNotEscape(t *testing.T) {
 		}
 		return &rC{}
 	})
-	s.WireContext[*rD](func(ctx context.Context) *rD {
-		if ctx != t.Context() {
-			t.Error("an old context revived a finished startup")
-		}
-		return &rD{}
-	})
 
 	done := make(chan error, 1)
 	go func() { done <- s.Run(t.Context()) }()
@@ -177,36 +154,8 @@ func TestStartupContextDoesNotEscape(t *testing.T) {
 	}
 	<-phase.Done()
 	kept.Get[*rC]()
-	if _, err := s.ResolveContext[*rD](context.WithoutCancel(phase)); err != nil {
-		t.Error(err)
-	}
 	s.Shutdown(nil)
 	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestStartupWorkerDoesNotDriveStartup(t *testing.T) {
-	s := di.New()
-	built := make(chan error, 1)
-	s.Value(true).Eager().Go(func(ctx context.Context, _ bool) error {
-		_, err := s.ResolveContext[int](ctx)
-		built <- err
-		<-ctx.Done()
-		return ctx.Err()
-	})
-	s.WireContext[int](func(ctx context.Context) int {
-		if ctx != t.Context() {
-			t.Error("worker passed the startup budget to a lazy constructor")
-		}
-		return 1
-	})
-	s.Value("last").Eager().OnStart(func(context.Context, string) error {
-		err := <-built
-		s.Shutdown(nil)
-		return err
-	})
-	if err := s.Run(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -234,207 +183,91 @@ func TestStartupContextFollowsTheHolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	child := root.Child("child")
-	child.Value(0).Eager().OnStart(func(ctx context.Context, _ int) error {
-		_, err := child.ResolveContext[*rB](ctx)
-		return err
+	child.Wire[bool](func(*rB) bool { return true }).Eager().OnStart(func(context.Context, bool) error {
+		child.Shutdown(nil)
+		return nil
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
-	defer cancel()
-	if err := child.Start(ctx); err != nil {
+	if err := child.Run(t.Context(), di.StartTimeout(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// A child's deadline limits its wait even when it is first to ask for a
-// parent's service. The parent finishes on its own context. (startup review, ce2a490)
-func TestStartupDeadlineWhileInitializingParent(t *testing.T) {
-	for _, step := range []string{"build", "start", "wait"} {
-		t.Run(step, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				root := di.New()
-				child := root.Child("child")
-				first, release := make(chan struct{}), make(chan struct{})
-				root.Value("first").Eager().OnStart(func(context.Context, string) error {
-					if step != "wait" {
-						<-first
-					}
-					return nil
-				})
-				root.Provide(func(*di.Scope) int {
-					if step == "build" {
-						<-release
-					}
-					return 42
-				}).OnStart(func(ctx context.Context, _ int) error {
-					if step != "build" {
-						<-release
-					}
-					return ctx.Err()
-				})
-				child.Wire[bool](func(int) bool { return true }).Eager()
-				if step != "build" {
-					child.Get[bool]() // record a dependency with a pending start
-				}
-				parentStart := make(chan error, 1)
-				go func() { parentStart <- root.Start(t.Context()) }()
-				synctest.Wait()
-
-				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-				defer cancel()
-				started := make(chan error, 1)
-				go func() { started <- child.Start(ctx) }()
-				<-ctx.Done()
-				synctest.Wait()
-				if len(started) == 0 {
-					t.Error("child startup still blocked on the parent")
-				}
-				close(release)
-				if err := <-started; !errors.Is(err, context.DeadlineExceeded) {
-					t.Errorf("child Start = %v", err)
-				}
-				close(first)
-				if err := <-parentStart; err != nil {
-					t.Fatal(err)
-				}
-				if n, err := root.Resolve[int](); err != nil || n != 42 {
-					t.Errorf("parent = %v, %v", n, err)
-				}
-				if err := root.Stop(t.Context()); err != nil {
-					t.Fatal(err)
-				}
-			})
-		})
-	}
-}
-
-// A startup wait ends on a deadline, not on a request to shut down.
-func TestStartupWaitForSharedBuild(t *testing.T) {
+// Start cannot roll back a dependency while a shared constructor still uses it.
+func TestStartupDeadlineWaitsForSharedBuild(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := di.New()
-		release := make(chan struct{})
-		s.Provide(func(*di.Scope) int { <-release; return 42 }).Eager()
-		go s.Get[int]()
+		release, stopped := make(chan struct{}), make(chan struct{})
+		s.Value("db").OnStop(func(context.Context, string) error { close(stopped); return nil })
+		s.Wire[int](func(string) int { <-release; return 1 }).Eager()
+		go func() {
+			if _, err := s.Resolve[int](); err != nil && !errors.Is(err, di.ErrStopped) {
+				t.Errorf("Resolve = %v", err)
+			}
+		}()
 		synctest.Wait()
-		ctx, cancel := context.WithCancel(t.Context())
-		started := make(chan error, 1)
-		go func() { started <- s.Start(ctx) }()
-		synctest.Wait()
-		cancel()
-		synctest.Wait()
-		select {
-		case err := <-started:
-			t.Fatalf("Start abandoned the build: %v", err)
-		default:
-		}
-		close(release)
-		if err := <-started; err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Stop(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-	})
-}
-
-// Start can begin rollback without waiting for a hook another resolution
-// claimed. Stop still waits for the hook. (startup review, ce2a490)
-func TestStartupDeadlineStartsRollbackWhileAnotherHookRuns(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := di.New()
-		first, second, drained := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		s.Value(&rA{}).Eager().
-			OnStart(func(context.Context, *rA) error { <-first; return nil }).
-			OnDrain(func(context.Context, *rA) error { close(drained); return nil })
-		s.Value(&rB{}).Eager().OnStart(func(context.Context, *rB) error { <-second; return nil })
 
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		started := make(chan error, 1)
 		go func() { started <- s.Start(ctx) }()
-		synctest.Wait()
-		go func() {
-			if _, err := s.Resolve[*rB](); !errors.Is(err, di.ErrStopped) {
-				t.Errorf("late hook: %v", err)
-			}
-		}()
-		synctest.Wait()
-		close(first)
-		synctest.Wait()
 		<-ctx.Done()
 		synctest.Wait()
-		if !isClosed(drained) || isClosed(s.Ready()) {
-			t.Error("startup deadline did not begin rollback")
+		if isClosed(stopped) {
+			t.Error("rollback closed the database while the constructor was using it")
 		}
-		close(second)
-		if err := <-started; !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Start = %v", err)
+		close(release)
+		if err := <-started; !errors.Is(err, context.DeadlineExceeded) || !isClosed(stopped) {
+			t.Fatalf("Start = %v, database stopped = %v", err, isClosed(stopped))
 		}
 	})
 }
 
-func TestResolveContextFailureAndCycle(t *testing.T) {
-	s := di.New()
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := s.ResolveContext[int](ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled ResolveContext = %v", err)
-	}
-	s.ProvideContext(func(ctx context.Context, sc *di.Scope) int {
-		return sc.Must(sc.ResolveContext[int](ctx))
-	})
-	if _, err := s.ResolveContext[int](t.Context()); !errors.Is(err, di.ErrCycle) {
-		t.Fatalf("cycle = %v", err)
-	}
-	if _, err := s.Resolve[int](); !errors.Is(err, di.ErrCycle) {
-		t.Fatalf("cached failure = %v", err)
-	}
-}
-
-func TestResolveContextCancellationLeavesSharedWorkRunning(t *testing.T) {
-	for _, step := range []string{"build", "start"} {
+func TestStartupDeadlineBetweenConstructors(t *testing.T) {
+	for _, step := range []string{"sibling", "dependent", "lookup"} {
 		t.Run(step, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := di.New()
-				release := make(chan struct{})
-				var built, started int
-				s.WireContext[int](func(ctx context.Context) (int, error) {
-					built++
-					if step == "build" {
-						<-release
-					}
-					return 42, ctx.Err()
-				}).OnStart(func(ctx context.Context, _ int) error {
-					started++
-					if step == "start" {
-						<-release
-					}
-					return ctx.Err()
-				})
-				if err := s.Start(t.Context()); err != nil {
-					t.Fatal(err)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				s.WireContext[int](func(ctx context.Context) int { <-ctx.Done(); return 1 })
+				s.Provide(func(*di.Scope) string { t.Error("built sibling after deadline"); return "" })
+				switch step {
+				case "sibling":
+					s.Wire[bool](func(int, string) bool { return true }).Eager()
+				case "dependent":
+					s.WireContext[bool](func(context.Context, int) bool {
+						t.Error("called dependent after deadline")
+						return true
+					}).Eager()
+				case "lookup":
+					s.ProvideContext(func(ctx context.Context, sc *di.Scope) bool {
+						<-ctx.Done()
+						return sc.Get[string]() != ""
+					}).Eager()
 				}
-				// Both the first caller and a waiter leave before the work ends.
-				for range 2 {
-					ctx, cancel := context.WithCancel(t.Context())
-					result := make(chan error, 1)
-					go func() { _, err := s.ResolveContext[int](ctx); result <- err }()
-					synctest.Wait()
-					cancel()
-					if err := <-result; !errors.Is(err, context.Canceled) {
-						t.Errorf("cancelled %s: %v", step, err)
-					}
-				}
-				go func() {
-					synctest.Wait()
-					close(release)
-				}()
-				if v, err := s.ResolveContext[int](t.Context()); err != nil || v != 42 || built != 1 || started != 1 {
-					t.Fatalf("Resolve = %d, %v; built %d, started %d", v, err, built, started)
-				}
-				if err := s.Stop(t.Context()); err != nil {
-					t.Fatal(err)
+				if err := s.Start(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Start = %v", err)
 				}
 			})
 		})
 	}
+}
+
+// A startup can reach a child's dependency before the normal start walk.
+func TestStartupDeadlineBetweenNestedStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := di.New()
+		var stopped bool
+		s.Provide(func(*di.Scope) string { return "child" }).Scoped().
+			OnStart(func(ctx context.Context, _ string) error { <-ctx.Done(); return nil }).
+			OnStop(func(context.Context, string) error { stopped = true; return nil })
+		s.Provide(func(sc *di.Scope) bool { return sc.Child("child").Get[string]() != "" }).Eager().
+			OnStart(func(context.Context, bool) error { t.Error("started dependent after deadline"); return nil }).
+			Go(func(context.Context, bool) error { t.Error("launched worker after deadline"); return nil })
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := s.Start(ctx); !errors.Is(err, context.DeadlineExceeded) || !stopped {
+			t.Fatalf("Start = %v, child stopped = %v", err, stopped)
+		}
+	})
 }

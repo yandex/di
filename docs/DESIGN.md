@@ -351,31 +351,21 @@ never reported as outstanding because the deadline passed too.
 
 `StartTimeout` belongs to **one startup operation**, not to the scope.
 Otherwise an unrelated caller building a singleton just before `Ready`
-could see the end of startup cancel its build and cache that failure for
-the lifetime of the application. The scope keeps the original context.
-Workers detach from that context and are cancelled by `Stop`.
+could cache a timeout for the lifetime of the application. Eager builds
+carry the operation on their constructor views, and the start walk passes
+it to hooks. Only holders whose nearest `Start` matches the operation use
+its deadline. This includes a child inheriting that start, but not a parent
+singleton reached from a separately started child.
 
-Eager resolutions carry the operation down the constructor path.
-`WireContext` and `ProvideContext` expose its context, and `OnStart` gets
-it too. A hook has no constructor path, so `ResolveContext` recovers the
-operation from a private context value. Only a holder whose nearest
-`Start` matches that operation uses its deadline. This includes a child
-that inherits the start, not a parent singleton reached from a separately
-started child. A child can stop waiting for that singleton even when
-it claimed the build or the start step: the work continues in the parent.
-The operation ends before readiness or rollback.
+`WireContext` and `ProvideContext` expose the initialization context.
+A new resolution, even from a hook, has no constructor path and uses the
+scope context. Workers detach from that context and are cancelled by `Stop`.
 
-A deadline ends startup between steps or while waiting for another build
-or start step. User code that owns a step must honour its context. Ordinary
-cancellation is a shutdown request, not a deadline: `Run` finishes the start
-first, as it does for a signal. A second signal cancels the phase context.
-
-A request's context, in contrast, bounds only its own wait. On a cold
-`ResolveContext` outside startup, the resolution can continue on another
-goroutine if the caller leaves. It keeps the registration claimed until the
-work settles. Waiting for someone else's build is cancellable too: the
-waiter removes its graph edge on either outcome, without changing the
-instance's result.
+Startup checks the deadline between constructors and start steps. It waits
+for a shared step to finish: abandoning a build could let rollback release
+dependencies the constructor is still using. Ordinary cancellation asks
+`Run` to shut down after startup, as a signal does. A second signal cancels
+the phase context.
 
 `Shutdown(cause)` does not wait for the stop, may be called from any goroutine, and
 propagates to ancestor scopes, so a service in a child can stop the
