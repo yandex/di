@@ -572,14 +572,18 @@ func TestRegistrationSiteNamesTheCaller(t *testing.T) {
 	s := di.New()
 	want("Provide", s, at(s.Provide(func(*di.Scope) *DB { return &DB{} })))
 	s = di.New()
+	want("ProvideContext", s, at(s.ProvideContext(func(context.Context, *di.Scope) *DB { return &DB{} })))
+	s = di.New()
 	want("Value", s, at(s.Value(&DB{})))
 	s = di.New()
 	want("Wire", s, at(s.Wire[*DB](func() *DB { return &DB{} })))
 	s = di.New()
+	want("WireContext", s, at(s.WireContext[*DB](func(context.Context) *DB { return &DB{} })))
+	s = di.New()
 	s.Value(&DB{})
 	want("Wrap", s, at(s.Wrap[*DB](func(db *DB) *DB { return db })))
-	if len(sites) != 4 {
-		t.Fatalf("checked %d registration methods, want 4", len(sites))
+	if len(sites) != 6 {
+		t.Fatalf("checked %d registration methods, want 6", len(sites))
 	}
 }
 

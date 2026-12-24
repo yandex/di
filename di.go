@@ -28,6 +28,10 @@
 // list it as unchecked, and [Scope.Explain] can show what it needed only
 // after it has been built.
 //
+// For constructors that do I/O, [Scope.WireContext] and [Scope.ProvideContext]
+// pass an initialization context first. Eager builds and their dependencies
+// share [StartTimeout] with the [Binding.OnStart] hooks run by startup.
+//
 // # Lifetimes
 //
 // A binding is a singleton by default, cached in the scope that registered
@@ -35,7 +39,7 @@
 // so it can see that scope's values, which is how request-scoped services are
 // declared once in the root. [Binding.Group] and [Scope.All] handle groups,
 // and [Scope.Maybe] resolves an optional dependency from inside a closure.
-// [Binding.Needs] says that a parameter of a Wire constructor is one of those
+// [Binding.Needs] says that a declared parameter is one of those
 // two — [AllOf] for a []T holding the group for T, [Optional] for a T that may
 // go unprovided — so a constructor that takes either is still a plain function
 // and its dependencies are still declared. An interface is served by a
@@ -202,9 +206,10 @@ type Event struct {
 // Scope is a container. A Scope value handed to a constructor is a view over
 // the same state that carries the current resolution path.
 type Scope struct {
-	st     *state // what this handle is a view over
-	r      *resolver
-	module string // the Module registering through this handle, or ""
+	st      *state // what this handle is a view over
+	r       *resolver
+	startup *startup // only on views driving eager builds
+	module  string   // the Module registering through this handle, or ""
 }
 
 // New creates a root scope: a container with no parent.
@@ -234,7 +239,7 @@ func (s *Scope) Child(name string) *Scope {
 	s.st.mu.Lock()
 	s.st.children = append(s.st.children, st)
 	s.st.mu.Unlock()
-	return &Scope{st: st, r: s.r, module: s.module}
+	return &Scope{st: st, r: s.r, startup: s.startup, module: s.module}
 }
 
 func (s *Scope) view(r *resolver) *Scope { return &Scope{st: s.st, r: r, module: s.module} }
@@ -252,7 +257,7 @@ type Module func(*Scope)
 // name is the enclosing function's.
 func (s *Scope) Use(mods ...Module) {
 	for _, m := range mods {
-		m(&Scope{st: s.st, r: s.r, module: moduleName(m)})
+		m(&Scope{st: s.st, r: s.r, startup: s.startup, module: moduleName(m)})
 	}
 }
 

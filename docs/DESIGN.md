@@ -348,17 +348,24 @@ Both of `Run`'s phases are bounded, and the two bounds mean different things;
 a bound of zero or less takes either off. `StopTimeout` bounds how long `Stop`
 *waits*, never whether a release is owed, and a step that has finished is
 never reported as outstanding because the deadline passed too.
-`StartTimeout` expires the context the start hooks get and ends the start
-between steps, so the start fails and rolls back; it bounds that phase and
-nothing else, since a constructor reads the scope's own context and a worker's
-is detached from the phase. "Between steps" is the whole of the guarantee: a
-service resolved from inside a start hook is started by `await` on
-the scope's context, within that hook, so a hook that waits on one is not
-bounded. A cancelled context is not a deadline: it is how
-`Run` is asked to exit, and the start finishes first — as it does for a signal
-during a slow start — so that the rollback has everything to undo. A second
-signal cancels the phase's context, during the start as during the stop, so a
-hook that honours its context cannot hold the process.
+
+`StartTimeout` belongs to **one startup operation**, not to the scope.
+Otherwise an unrelated caller building a singleton just before `Ready`
+could cache a timeout for the lifetime of the application. Eager builds
+carry the operation on their constructor views, and the start walk passes
+it to hooks. Only holders whose nearest `Start` matches the operation use
+its deadline. This includes a child inheriting that start, but not a parent
+singleton reached from a separately started child.
+
+`WireContext` and `ProvideContext` expose the initialization context.
+A new resolution, even from a hook, has no constructor path and uses the
+scope context. Workers detach from that context and are cancelled by `Stop`.
+
+Startup checks the deadline between constructors and start steps. It waits
+for a shared step to finish: abandoning a build could let rollback release
+dependencies the constructor is still using. Ordinary cancellation asks
+`Run` to shut down after startup, as a signal does. A second signal cancels
+the phase context.
 
 `Shutdown(cause)` does not wait for the stop, may be called from any goroutine, and
 propagates to ancestor scopes, so a service in a child can stop the
@@ -400,11 +407,12 @@ never left half done.
 
 - **Edges, while constructors run.** Each resolution appends the instance it
   produced to the asking instance's dependency list. `Explain` and `Graph`
-  draw it; nothing in the build, start or stop machinery reads it.
-- **Declared parameters, at registration.** A `Wire` constructor or a `Wrap`
-  wrapper reports its parameter types, so `Validate` can walk the graph
-  before anything is built and `Explain` can draw a service that does not
-  exist yet. Two parameters cannot be read off a type alone — a group and
+  draw it; a start step uses it to start pending dependencies first.
+- **Declared parameters, at registration.** `Wire`, `WireContext` and `Wrap`
+  report their dependency types, excluding the injected context or wrapped
+  value. `Validate` can walk the graph before anything is built and
+  `Explain` can draw a service that does not exist yet. Two parameters
+  cannot be read off a type alone — a group and
   one that may go unprovided — so `Needs` says which they are, matching
   `di.AllOf[T]()` to a `[]T` (a variadic `...T` is one) and `di.Optional[T]()` to a `T`. They fill exactly as `All` and `Maybe` do; what
   the marker buys is that the parameter stays in the declared graph, where a
@@ -464,10 +472,10 @@ in a goroutine a constructor started, use `Resolve` rather than `Get`; an
 started; and no hook may call `Stop` on its own scope or an ancestor. Each
 would be a wait on itself. `Shutdown` does not wait for the stop.
 
-**Closures are unchecked.** A `Provide` closure's dependencies are known only
-once it runs, so a missing dependency of a lazy closure surfaces on first
-resolution, or at `Start` if the service is eager. `Validate` checks what
-`Wire` and `Wrap` declare and lists the closures as unchecked
+**Closures are unchecked.** `Provide` and `ProvideContext` reveal dependencies
+only when the closure runs. A missing dependency surfaces on first resolution,
+or at `Start` if the service is eager. `Validate` checks what
+`Wire`, `WireContext` and `Wrap` declare and lists the closures as unchecked
 ([#3](https://github.com/yandex/di/issues/3)).
 
 ## Where this lives in the source
@@ -475,7 +483,7 @@ resolution, or at `Start` if the service is eager. `Validate` checks what
 | File | What it holds |
 |---|---|
 | [`di.go`](../di.go) | the package doc, keys, events, `Scope`, modules, `Test` |
-| [`binding.go`](../binding.go) | registration: `Provide`, `Value`, `Wire`, `Wrap` and the `Binding` handle |
+| [`binding.go`](../binding.go) | registration, constructor signatures and the `Binding` handle |
 | [`state.go`](../state.go) | a scope's registry, `freeze`, the readers that walk the parent chain |
 | [`resolve.go`](../resolve.go) | the resolution path, both cycle detectors, the build step, `Get` and friends |
 | [`lifecycle.go`](../lifecycle.go) | the phase machine, the hooks, `Start` and `Stop` |

@@ -307,18 +307,23 @@ func (st *state) startRecord() *startRec {
 	return st.start.Load()
 }
 
-// runContext walks up to the nearest state Start was called on. running
-// reports whether that Start has reached its hook phase; it is never true with
-// a nil ctx, since start records the context before setting the flag.
-func (st *state) runContext() (ctx context.Context, running bool) {
+// currentStart finds the nearest Start, skipping records made by Ready alone.
+func (st *state) currentStart() (*startRec, bool) {
 	for ; st != nil; st = st.parent {
-		if r := st.start.Load(); r != nil {
-			if p := r.ctx.Load(); p != nil {
-				return *p, st.running.Load()
-			}
+		if r := st.start.Load(); r != nil && r.ctx.Load() != nil {
+			return r, st.running.Load()
 		}
 	}
 	return nil, false
+}
+
+// runContext reports the scope context and whether Start reached its hook phase.
+func (st *state) runContext() (ctx context.Context, running bool) {
+	r, running := st.currentStart()
+	if r == nil {
+		return nil, false
+	}
+	return *r.ctx.Load(), running
 }
 
 // everStarted reports whether Start was called on this scope or an ancestor.

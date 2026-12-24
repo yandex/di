@@ -3,8 +3,7 @@ package di
 // Rendering the graph. Nothing here takes part in resolution or teardown: it
 // reads the edges resolve.go records while constructors run, under the
 // instance's owning mutex and never two of those at once, and the dependency
-// lists Wire and Wrap declare, read only once committed, since Needs edits
-// them until then.
+// lists declared by Wire, WireContext and Wrap, read only once committed.
 
 import (
 	"fmt"
@@ -18,8 +17,8 @@ import (
 // registration site, followed by what needed it.
 //
 // A built service has a recorded tree. One that has not been built is
-// reported as such; if it was registered with Wire or Wrap, its declared
-// dependencies are drawn under it with dashed edges, each continuing as a
+// reported as such. For Wire, WireContext and Wrap, declared dependencies
+// are drawn under it with dashed edges, each continuing as a
 // recorded tree where built and a declared one where not, and "declared by"
 // lists the unbuilt services that declare it, each in the scope it would be
 // built in: a Scoped one in this scope when this scope resolves it. A closure

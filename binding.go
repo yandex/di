@@ -24,8 +24,8 @@ type binding struct {
 	eager    bool
 	override bool   // declared to replace an earlier registration of the key
 	isValue  bool   // registered with Value: lifetimes do not apply
-	declares bool   // registered with Wire or Wrap, so wants is all the build resolves besides what a wrapper wraps
-	wants    []want // the constructor's parameters, past a wrapper's first
+	declares bool   // wants lists every dependency besides what a wrapper wraps
+	wants    []want // excludes the injected context or wrapped value
 	build    func(*Scope) any
 
 	// inner is the registration a Wrap composes over, bound when Wrap is
@@ -97,8 +97,8 @@ func (b *binding) validate() {
 	}
 }
 
-// Binding is the typed handle returned by Provide, Value, Wire and Wrap. Its
-// methods refine the registration; they must be called before the scope
+// Binding is the typed handle returned by a registration. Its methods
+// refine the registration; they must be called before the scope
 // commits its registrations, which the first thing to read them does: a
 // resolution through the scope or below it, Start, Validate, Explain or
 // Modules. Each hook may be set once.
@@ -154,6 +154,19 @@ func (s *Scope) Provide[T any](ctor func(*Scope) T) Binding[T] {
 	return Binding[T]{s, s.register(key{t: reflect.TypeFor[T]()}, func(s *Scope) any { return ctor(s) }, nil)}
 }
 
+// ProvideContext is [Scope.Provide] with an initialization context. During
+// startup, work driven by [Scope.Start] or [Scope.Run] receives the startup
+// context, including [StartTimeout]. Otherwise it receives [Scope.Context].
+// Use the context for construction only, not for the lifetime of the service.
+func (s *Scope) ProvideContext[T any](ctor func(context.Context, *Scope) T) Binding[T] {
+	if ctor == nil {
+		panic(fmt.Sprintf("di: ProvideContext[%s]: constructor is nil", typeName(reflect.TypeFor[T]())))
+	}
+	return Binding[T]{s, s.register(key{t: reflect.TypeFor[T]()}, func(s *Scope) any {
+		return ctor(s.buildContext(), s)
+	}, nil)}
+}
+
 // Value registers an already-built instance.
 func (s *Scope) Value[T any](v T) Binding[T] {
 	b := s.register(key{t: reflect.TypeFor[T]()}, func(*Scope) any { return v }, func(b *binding) { b.isValue = true })
@@ -179,9 +192,8 @@ func callsite(skip int) string {
 // Wire adds is that the dependencies are known at registration. A variadic
 // ...T is a []T parameter like any other, which Needs fills with the group
 // for T, and a context.Context parameter is a key like any other, served only
-// if something provides one: a constructor that needs the context Start was
-// given reads Scope.Context from a Provide closure. A non-nil error from ctor
-// aborts the build as s.Must does.
+// if something provides one. Use [Scope.WireContext] for an initialization
+// context instead. A non-nil error from ctor aborts the build as s.Must does.
 //
 // T is spelled out because it cannot be inferred from an untyped argument. A
 // result merely assignable to T is accepted, so a concrete constructor may
@@ -193,6 +205,30 @@ func (s *Scope) Wire[T any](ctor any) Binding[T] {
 	b := s.register(key{t: served}, func(s *Scope) any {
 		args := make([]reflect.Value, len(wants))
 		s.arguments(wants, args)
+		return call(invoke, args, fails, served)
+	}, func(b *binding) { b.wants, b.declares = wants, true })
+	return Binding[T]{s, b}
+}
+
+// WireContext is [Scope.Wire] with the initialization context described by
+// [Scope.ProvideContext] as the constructor's first parameter:
+//
+//	s.WireContext[*DB](Dial) // func Dial(context.Context, Config) (*DB, error)
+//
+// Only the remaining parameters are dependencies, including any further
+// context.Context parameters. [Binding.Needs] applies to those parameters.
+func (s *Scope) WireContext[T any](ctor any) Binding[T] {
+	served := reflect.TypeFor[T]()
+	name := "WireContext[" + typeName(served) + "]"
+	invoke, ft, fails := function(name, "constructor", ctor, served)
+	if ft.NumIn() == 0 || ft.In(0) != reflect.TypeFor[context.Context]() {
+		panic(fmt.Sprintf("di: %s: constructor %s must take context.Context as its first parameter", name, ft))
+	}
+	wants := params(ft, 1)
+	b := s.register(key{t: served}, func(s *Scope) any {
+		args := make([]reflect.Value, len(wants)+1)
+		args[0] = reflect.ValueOf(s.buildContext())
+		s.arguments(wants, args[1:])
 		return call(invoke, args, fails, served)
 	}, func(b *binding) { b.wants, b.declares = wants, true })
 	return Binding[T]{s, b}
@@ -556,6 +592,7 @@ func (s *Scope) arguments(wants []want, args []reflect.Value) {
 		}
 		args[i] = slice
 	}
+	s.startup.checkBuild() // the last dependency may have used up the deadline
 }
 
 // current is the registration serving k in this scope as of now, pending or
@@ -643,8 +680,8 @@ func (b Binding[T]) Override() Binding[T] {
 	return b.edit(func(b *binding) { b.override = true })
 }
 
-// Need says how one parameter of a Wire constructor or a Wrap wrapper is
-// resolved, for Binding.Needs. Make one with Optional or AllOf.
+// Need says how a declared parameter is resolved, for Binding.Needs.
+// Make one with Optional or AllOf.
 type Need struct {
 	k    key
 	kind wantKind
@@ -689,8 +726,8 @@ func AllOf[T any]() Need {
 // a T, AllOf[T] to a []T or a ...T — so the order of the parameters is the
 // constructor's business and only the type has to agree. A Need matching no
 // parameter is rejected here, as is a second Need for one parameter, and so
-// is Needs on anything but a Wire or Wrap registration: a closure resolves
-// what it needs itself.
+// is Needs on anything but Wire, WireContext or Wrap: a closure resolves what
+// it needs itself.
 //
 // What this buys over Scope.Maybe and Scope.All is that the dependency stays
 // declared: Scope.Validate checks it, Scope.Explain draws it before anything
@@ -699,7 +736,7 @@ func (b Binding[T]) Needs(needs ...Need) Binding[T] {
 	at := callsite(1)
 	return b.edit(func(b *binding) {
 		if !b.declares {
-			panic(fmt.Sprintf("di: %s (provided at %s): Needs at %s applies to a Wire or Wrap constructor, whose parameters are known; a closure resolves what it needs itself",
+			panic(fmt.Sprintf("di: %s (provided at %s): Needs at %s applies to a Wire, WireContext or Wrap constructor; a closure resolves what it needs itself",
 				b.key, b.where(), at))
 		}
 		for _, n := range needs {
@@ -777,9 +814,8 @@ func (b Binding[T]) Eager() Binding[T] { return b.edit(func(b *binding) { b.eage
 // starts it: one that panics fails the start step, like a panicking
 // constructor, and the service is never served.
 //
-// The hook's context bounds the start: under Run it expires with
-// StartTimeout, so a hook that keeps a context for work outliving the start
-// should take Scope.Context instead.
+// Hooks driven by [Scope.Run] share [StartTimeout] with eager constructors.
+// Use [Scope.Context] for work that outlives startup.
 //
 // A binding has one OnStart, and a second is rejected: put the whole start in
 // one hook.

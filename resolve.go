@@ -227,6 +227,13 @@ func (s *Scope) enter() *Scope {
 	return s.view(topLevel)
 }
 
+func (s *Scope) buildContext() context.Context {
+	if s.startup != nil {
+		return s.startup.ctx
+	}
+	return s.Context()
+}
+
 // get is the panic boundary for Get and Maybe outside a constructor.
 func (s *Scope) get[T any](kind wantKind) (T, bool) {
 	if !s.inFlight() {
@@ -459,7 +466,9 @@ func (s *Scope) resolveBy(b *binding, owner *state, byKey bool) (any, bool) {
 		// line other cores read.
 		v = in.value
 	} else {
+		s.startup.checkBuild()
 		sc := s.view(s.r.child(b, holder))
+		sc.startup = s.startup.forScope(holder)
 		// The node stops being a dependency when this resolution returns,
 		// however it returns. See resolver.done.
 		defer sc.r.done.Store(true)
@@ -530,7 +539,7 @@ func (s *Scope) await(in *instance, holder *state) (any, error) {
 	if in.ph == phaseBuilt {
 		if ctx, running := holder.runContext(); running {
 			holder.mu.Unlock()
-			_ = in.ensureStarted(ctx, holder)
+			_ = in.ensureStarted(ctx, holder, nil)
 			holder.mu.Lock()
 		}
 	}
@@ -609,7 +618,7 @@ func (s *Scope) construct(in *instance, holder *state) (err error) {
 		}
 		holder.report(EventBuild, b, t0, err)
 	}()
-	in.value = b.build(&Scope{st: holder, r: s.r, module: b.module})
+	in.value = b.build(&Scope{st: holder, r: s.r, startup: s.startup, module: b.module})
 	return nil
 }
 
