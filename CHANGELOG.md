@@ -8,13 +8,19 @@ upgrade can break a caller.
 
 ## [Unreleased]
 
-An upgrade does not break callers.
+## [1.1.0] - 2026-12-24
+
+No breaking changes. Upgrade with `go get golang.yandex/di@v1.1.0`.
 
 ### Added
 
 - `WireContext` and `ProvideContext` pass an initialization context to
   constructors. Eager builds and their dependencies share `StartTimeout`
   with start hooks. Plain `Wire` still treats `context.Context` as a key.
+
+  Both `dihttp.Serve` and `digrpc.Serve` accept these bindings for servers
+  that do I/O during construction. For work tied to an HTTP request or
+  RPC, use `r.Context()` or `call.Context` instead.
 
 ### Fixed
 
@@ -1533,6 +1539,7 @@ rollback and deterministic stop order, `Run` hooks for workers, health
 checks, `Run` and `Shutdown` for graceful termination, and observability
 events.
 
-[Unreleased]: https://github.com/yandex/di/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/yandex/di/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/yandex/di/releases/tag/v1.1.0
 [digrpc/v1.0.2]: https://github.com/yandex/di/tree/digrpc/v1.0.2/digrpc
 [1.0.2]: https://github.com/yandex/di/releases/tag/v1.0.2
