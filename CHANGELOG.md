@@ -8,6 +8,11 @@ upgrade can break a caller.
 
 ## [Unreleased]
 
+## [digrpc/v1.1.0] - 2026-12-24
+
+The gRPC adapter now requires `golang.yandex/di` v1.1.0. No exported API
+changes. Upgrade with `go get golang.yandex/di/digrpc@v1.1.0`.
+
 ## [1.1.0] - 2026-12-24
 
 No breaking changes. Upgrade with `go get golang.yandex/di@v1.1.0`.
@@ -1540,6 +1545,7 @@ checks, `Run` and `Shutdown` for graceful termination, and observability
 events.
 
 [Unreleased]: https://github.com/yandex/di/compare/v1.1.0...HEAD
+[digrpc/v1.1.0]: https://github.com/yandex/di/tree/digrpc/v1.1.0/digrpc
 [1.1.0]: https://github.com/yandex/di/releases/tag/v1.1.0
 [digrpc/v1.0.2]: https://github.com/yandex/di/tree/digrpc/v1.0.2/digrpc
 [1.0.2]: https://github.com/yandex/di/releases/tag/v1.0.2
